@@ -1,0 +1,5 @@
+*.o
+*.tmp
+*.ipa
+*.tipa
+.DS_Store
