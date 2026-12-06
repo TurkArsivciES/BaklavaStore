@@ -1,6 +1,6 @@
 # BaklavaStore 🥮
 
-<img src="icon.png" width="128">
+<img src="Resources/icon.png" width="128">
 
 App Store uygulamalarının eski sürümlerini indirmeye yarayan, TrollStore ile kurulan iOS uygulaması.
 Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı.
