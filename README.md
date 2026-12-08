@@ -36,7 +36,22 @@ Bu yüzden Nyxian'da ek linker ayarı gerekmez.
 
 ## Hızlı kurulum
 
-[Releases](../../releases) sayfasından `BaklavaStore.tipa` dosyasını indir ve TrollStore / TrollStore Lite ile kur.
+### TrollStore / TrollStore Lite
+[Releases](../../releases) sayfasından `BaklavaStore.tipa` dosyasını indir ve TrollStore ile kur.
+
+### Jailbreak (Sileo / Zebra)
+Paket yöneticine şu kaynağı ekle:
+
+```
+https://turkarsivcies.github.io/repo/
+```
+
+Ardından **BaklavaStore**'u ara ve kur. Rootless (Dopamine, palera1n) ve rootful jailbreak'ler desteklenir; paket yöneticin uygun olanı kendisi seçer.
+İstersen `.deb` dosyalarını [Releases](../../releases) sayfasından indirip Filza ile de kurabilirsin:
+- `iphoneos-arm64` → rootless
+- `iphoneos-arm` → rootful
+
+> TrollStore sürümüyle jailbreak sürümünü aynı anda kurma; ikisi aynı uygulamadır.
 
 ## Kendin derlemek (bilgisayarsız)
 
