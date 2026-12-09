@@ -13,6 +13,24 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı.
   - **Sürüm ID'sini elle gir**,
   - veya **en güncel sürümü indir**.
 - App Store linki ya da uygulama ID'si girerek de indirebilirsin.
+- **Uygulama verilerini yedekle ve geri yükle** (Apps Manager benzeri):
+  - Bir uygulamaya dokun → **Verileri yedekle**. Belgeler, ayarlar ve kayıtlar yedeklenir (önbellek hariç).
+  - Sağ üstteki 📦 **Yedekler** ekranından geri yükle, `.zip` olarak paylaş ya da sil.
+  - Yedekler `/var/mobile/Documents/BaklavaStore/Backups` klasöründe durur; Filza ile de görülebilir.
+  - Geri yüklemek için uygulamanın kurulu olması gerekir. Sürüm farklıysa uyarı gösterilir.
+- **Kurulu uygulamayı IPA olarak dışa aktar:**
+  - Bir uygulamaya dokun → **IPA olarak dışa aktar**. Apple sunucularıyla iletişim kurulmaz; IPA cihazdaki uygulamadan üretilir.
+  - IPA'lar `/var/mobile/Documents/BaklavaStore/IPAs` klasörüne kaydedilir ve istenirse paylaşılabilir.
+  - App Store uygulamaları FairPlay ile şifrelidir; dışa aktarılan IPA da şifreli kalır ve sadece uygulamayı indiren Apple ID ile çalışır.
+  - **Kişisel bilgileri temizle** seçeneği, `iTunesMetadata.plist` içindeki Apple ID e-postanı ve adını siler.
+
+> 🔒 **Gizlilik notu:** Yedekleme özelliği için BaklavaStore'un tüm uygulama verilerine erişim izni vardır
+> (TrollStore kurulumda bunu "unsandboxed" ve "Accessible Containers" uyarılarıyla gösterir).
+> BaklavaStore verileri hiçbir yere göndermez; yedekler sadece cihazında,
+> `/var/mobile/Documents/BaklavaStore/Backups` klasöründe tutulur. Kod açık kaynaktır, isteyen doğrulayabilir.
+>
+> Yedekler ve IPA'lar senin hesabına ait bilgiler ve satın alımlar içerebilir; sadece kendi cihazlarında kullan.
+
 
 Apple ID girişi yoktur: indirme, cihazda App Store'a zaten giriş yapılmış hesapla yapılır.
 Sadece o hesabın daha önce "satın aldığı" (ücretsiz dahil) uygulamaların eski sürümleri inebilir.
@@ -22,9 +40,13 @@ Sadece o hesabın daha önce "satın aldığı" (ücretsiz dahil) uygulamaların
 | Dosya | Görevi |
 |---|---|
 | `Main.m`, `AppDelegate.*`, `SceneDelegate.*` | Uygulama başlangıcı |
-| `BSRootViewController.*` | Ana ekran: indirme butonu + kurulu uygulamalar |
+| `BSRootViewController.*` | Ana ekran: indirme butonu, kurulu uygulamalar, uygulama işlemleri |
 | `BSVersionPickerViewController.*` | Sürüm seçme ekranı |
 | `BSStore.*` | App Store araması, sürüm listesi, indirme isteği |
+| `BSBackup.*` | Uygulama verilerini yedekleme ve geri yükleme |
+| `BSBackupsViewController.*` | Yedekler ekranı |
+| `BSIPAExport.*` | Kurulu uygulamayı IPA olarak dışa aktarma, şifreleme kontrolü |
+| `BSZip.*` | Zip oluşturucu (yedek paylaşma ve IPA için, ZIP64 destekli) |
 | `BSPrivate.h` | Gizli Apple API bildirimleri (StoreKitUI, LSApplicationWorkspace) |
 | `entitlements.plist` | TrollStore için gereken izinler |
 | `package.sh` | ldid ile imzalayıp `.tipa` yapan betik (alternatif) |
@@ -82,6 +104,12 @@ zip -qr /var/mobile/Documents/BaklavaStore.tipa Payload && echo TAMAM
 - Sürüm listesi üçüncü taraf bir sunucudan gelir (`apis.bilin.eu.org`); kapalıysa elle ID gir.
 - Uygulama zaten kuruluysa, eski sürümü indirmeden önce silmen gerekebilir.
 - İndirme isteği gönderildikten sonra ilerleme ana ekranda görünür; uygulama içinde takip edilmez.
+
+## Sürüm geçmişi
+
+- **1.2:** Uygulama verilerini yedekleme, geri yükleme ve zip olarak paylaşma. Kurulu uygulamayı IPA olarak dışa aktarma.
+- **1.1:** Jailbreak için `.deb` desteği ve Sileo/Zebra deposu (`https://turkarsivcies.github.io/repo/`).
+- **1.0:** İlk sürüm. App Store uygulamalarının eski sürümlerini indirme.
 
 ## Lisans ve teşekkür
 

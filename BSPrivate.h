@@ -28,9 +28,14 @@
 
 // CoreServices / MobileCoreServices (gizli kısım)
 @interface LSApplicationProxy : NSObject
++ (id)applicationProxyForIdentifier:(NSString *)identifier;
 @property (nonatomic, readonly) NSString *localizedName;
 @property (nonatomic, readonly) NSString *bundleIdentifier;
 @property (nonatomic, readonly) NSURL *bundleURL;
+@property (nonatomic, readonly) NSURL *dataContainerURL;
+@property (nonatomic, readonly) NSString *shortVersionString;
+@property (nonatomic, readonly) NSString *bundleVersion;
+@property (nonatomic, readonly, getter=isInstalled) BOOL installed;
 @end
 
 @interface LSApplicationWorkspace : NSObject
