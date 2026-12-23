@@ -5,7 +5,7 @@
 🇬🇧 [English below](#english)
 
 App Store uygulamalarının eski sürümlerini indirmeye yarayan, TrollStore ile kurulan iOS uygulaması.
-Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz Türkçe ve İngilizce; cihazın diline göre açılır.
+Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz Türkçe, İngilizce ve Endonezce; cihazın diline göre açılır.
 
 ## 📸 Ekran görüntüleri / Screenshots
 
@@ -21,6 +21,25 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
   <img src="screenshots/library.png" width="420" alt="IPA Kütüphanesi / IPA Library">
   <img src="screenshots/ipa-details.png" width="420" alt="IPA ayrıntıları / IPA details">
 </p>
+
+## 1.5'te yeni
+
+- **Yeni arayüz:** Alt sekmeler (Uygulamalar, Güncellemeler, Kütüphane, Ayarlar) ve App Store'a benzeyen **uygulama sayfası**
+  (puan, yaş, kategori, boyut, sürümler, işlemler, yenilikler, bilgiler). Sayfadan uygulamayı App Store'da da açabilirsin.
+- **Güncellemeler:** Eski sürümde kalan uygulamalar; son sürümün tarihi ve notuyla. Tek tek ya da hepsini güncelle,
+  istemediğini yok say ya da başka bir sürüm seç.
+- **Sürüm geçmişi:** Uygulamanın App Store'daki sürüm geçmişi, notları ve tarihleriyle. Sunucuda hâlâ duran sürümler
+  sunucu tarihi ve İNDİR düğmesiyle eşleştirilir.
+- **Kod imzası kontrolü:** Her sürümün kod imzası build ve tarihle birlikte otomatik okunur (IPA indirilmez, paketin sadece
+  sonu okunur). iOS 15 ve sonrasında kurulamayan eski imzalı sürümler (`0xe8008029`) önceden gösterilir.
+- **Sürüm ayrıntıları:** Uyumluluk (minimum iOS, mimari, cihaz ailesi, yetenekler), imza, Xcode/SDK, diller.
+- **Sürüm listesi filtreleri:** Uyumluluk, mimari, yıl, favoriler ve sıralama. Tarihler saniyesiyle (`1 Ocak 2000 01:22:47`).
+- **Değerlendirmeler ve yorumlar:** İstediğin ülkenin App Store'undaki puan ve yorumlar; yıldıza göre filtre, en yeni / en faydalı.
+  Yıldız verme ve yorum yazma BaklavaStore'un içinden, cihazdaki Apple ID ile.
+- **İlerleme BaklavaStore'da:** IPA indirme ve kurulum ekranı kaplamadan üstte bir kartta görünür; App Store kurulumu da takip edilir.
+- **Satın Alınanlar:** App Store'dan kaldırılan uygulamalar için filtre.
+- **Ayarlar:** Dil, App Store ülkesi, otomatik imza kontrolü, yedekler, günlük.
+- Tarihler artık `1 Ocak 2000` biçiminde. Günlük dosyası `BaklavaStore-log.txt` oldu.
 
 ## Ne yapar?
 
@@ -42,7 +61,7 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
   yapılmadan StoreServices `SSURLConnectionRequest` ile cihazın App Store servisine (itunesstored) yaptırılır.
   Hesap anahtarı, kbsync ve cihaz kimliği (appstored'un kaydettiği GUID) gerçek App Store servisinden gelir.
   Apple'ın cevabındaki `softwareVersionExternalIdentifiers` = uygulamanın **tüm** sürümleri. Üçüncü taraf sunucu kullanılmaz.
-  Sadece bu Apple ID'nin sahip olduğu uygulamalarda çalışır. Her istek `Documents/BaklavaStore/itunes-log.txt`'ye yazılır.
+  Sadece bu Apple ID'nin sahip olduğu uygulamalarda çalışır. Her istek `Documents/BaklavaStore/BaklavaStore-log.txt`'ye yazılır.
 - **Her sürümün bilgisi:** Sürüm numarası, build, ID, tarih ve boyut. ipatool'un `get-version-metadata` yöntemiyle
   her sürümün **kendi IPA'sındaki Info.plist** okunur (IPA indirilmez, sadece o dosya HTTP Range ile alınır).
   Tarih, Info.plist'in IPA içindeki tarihidir; okunamazsa paketin Last-Modified tarihi kullanılır. Satırlar ekranda göründükçe iTunes'a sorulur (aynı anda en fazla 2 istek) ve cihazda saklanır.
@@ -54,7 +73,7 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
   Liste eksikse App Store'da hesabın > **Satın Alınanlar** sayfasını bir kez açıp yenile.
 - **Uygulama verilerini yedekle ve geri yükle** (Apps Manager benzeri):
   - Bir uygulamaya dokun → **Verileri yedekle**. Belgeler, ayarlar ve kayıtlar yedeklenir (önbellek hariç).
-  - Sağ üstteki 📦 **Yedekler** ekranından geri yükle, `.zip` olarak paylaş ya da sil.
+  - **Ayarlar → Yedekler** ekranından geri yükle, `.zip` olarak paylaş ya da sil.
   - Yedekler `/var/mobile/Documents/BaklavaStore/Backups` klasöründe durur; Filza ile de görülebilir.
   - Geri yüklemek için uygulamanın kurulu olması gerekir. Sürüm farklıysa uyarı gösterilir.
 - **Kurulu uygulamayı IPA olarak dışa aktar:**
@@ -62,13 +81,13 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
   - IPA'lar `/var/mobile/Documents/BaklavaStore/IPAs` klasörüne kaydedilir ve istenirse paylaşılabilir.
   - App Store uygulamaları FairPlay ile şifrelidir; dışa aktarılan IPA da şifreli kalır ve sadece uygulamayı indiren Apple ID ile çalışır.
   - **Kişisel bilgileri temizle** seçeneği, `iTunesMetadata.plist` içindeki Apple ID e-postanı ve adını siler.
-- **IPA Kütüphanesi** (sağ üstteki 📚):
+- **IPA Kütüphanesi** (**Kütüphane** sekmesi):
   - Dışa aktarılan IPA'ları ikon, sürüm, boyut ve tarihle listeler; ara, sırala, sil.
   - Bir IPA'ya dokununca **ayrıntıları** gösterir: bundle ID, sürüm, minimum iOS, mimari (32/64 bit), şifreleme,
     geliştirici, kategori, App Store ID'si, **sürüm ID'si**, satın alma tarihi. Satıra uzun basınca kopyalanır.
   - Oradan **aynı sürümü App Store'dan tekrar indir**, IPA'yı paylaş (AirDrop dahil) ya da sil.
   - Klasöre elle koyduğun IPA'lar da listelenir.
-- **Dil:** Sol üstteki 🌐 menüsünden Türkçe, İngilizce ya da cihaz dili seçilebilir.
+- **Dil:** **Ayarlar → Dil**'den Türkçe, İngilizce, Endonezce ya da cihaz dili seçilebilir.
 
 > 🔒 **Gizlilik notu:** Yedekleme özelliği için BaklavaStore'un tüm uygulama verilerine erişim izni vardır
 > (TrollStore kurulumda bunu "unsandboxed" ve "Accessible Containers" uyarılarıyla gösterir).
@@ -87,6 +106,17 @@ Sadece o hesabın daha önce "satın aldığı" (ücretsiz dahil) uygulamaların
 |---|---|
 | `Main.m`, `AppDelegate.*`, `SceneDelegate.*` | Uygulama başlangıcı |
 | `BSRootViewController.*` | Ana ekran: indirme butonu, kurulu uygulamalar, uygulama işlemleri |
+| `BSTabBarController.*` | Alt sekmeler |
+| `BSAppPageViewController.*` | Uygulama sayfası |
+| `BSUpdates.*`, `BSUpdatesViewController.*` | Güncellemeler |
+| `BSSettingsViewController.*` | Ayarlar |
+| `BSVersionDetailViewController.*` | Sürüm ayrıntıları |
+| `BSVersionHistoryViewController.*`, `BSAppStoreHistory.*` | App Store sürüm geçmişi |
+| `BSReviews.*`, `BSReviewsViewController.*`, `BSWriteReviewViewController.*` | Değerlendirmeler, yorumlar, yorum yazma |
+| `BSCodeSign.*` | Kod imzası okuma (sürümün paketinden, indirmeden) |
+| `BSCompat.*` | Sürümün cihazla uyumluluğu |
+| `BSActivityBanner.*`, `BSInstallWatcher.*` | Üstteki ilerleme kartı, kurulum takibi |
+| `BSInstaller.*`, `BSAppManager.*`, `BSDownloadLink.*` | IPA kurulumu (installd), uygulama aç/sil, indirme bağlantıları |
 | `BSVersionPickerViewController.*` | Sürüm seçme ekranı (favori sürümler dahil) |
 | `BSFavorites.*` | Favori uygulamalar ve favori sürümler |
 | `BSFavoriteVersionsViewController.*` | Favori sürümler ekranı |
@@ -117,7 +147,7 @@ Sadece o hesabın daha önce "satın aldığı" (ücretsiz dahil) uygulamaların
 
 ### Çeviri yapmak
 Koddaki metinler İngilizcedir; diğer diller `Resources/Localizable-<dil>.strings` dosyalarındadır.
-Yeni bir dil eklemek için `Localizable-tr.strings` dosyasını örneğin `Localizable-id.strings` (Endonezyaca) adıyla kopyala
+Yeni bir dil eklemek için `Localizable-tr.strings` dosyasını örneğin `Localizable-de.strings` (Almanca) adıyla kopyala
 ve tırnak içindeki sağ tarafları çevir. Kod bilmek gerekmez; `%@`, `%lu` gibi işaretleri olduğu gibi bırak.
 
 Gizli framework'lere **link edilmez**; `StoreKitUI` çalışma anında `dlopen` ile yüklenir.
@@ -149,6 +179,9 @@ Ardından **BaklavaStore**'u ara ve kur. Rootless (Dopamine, palera1n) ve rootfu
 2. Nyxian → Projects → **içe aktar** düğmesi → zip'i seç.
 3. Projeyi aç → **⋯ → Export**. Çıkan `.ipa`'yı TrollStore olan cihaza gönder.
 
+> Nyxian'ın bağlayıcısındaki bir hata yüzünden `Config/Project.plist` içindeki `NXLinkerFlags`'te
+> `-headerpad_max_install_names` bulunur; silme (yoksa "unknown argument" / "must specify -arch" hatası çıkabilir).
+
 ### 2. İmzalama — NewTerm (jailbreak + `ldid`)
 Nyxian, Apple'ın özel izinlerini (entitlements) ekleyemez; bunu `ldid` yapar.
 `.ipa`'yı `/var/mobile/Documents/BaklavaStore.ipa` olarak koy, `entitlements.plist`'i de aynı klasöre kopyala, sonra:
@@ -171,10 +204,12 @@ zip -qr /var/mobile/Documents/BaklavaStore.tipa Payload && echo TAMAM
 - Sürüm listesi sadece bu Apple ID'nin sahip olduğu (daha önce indirdiği/satın aldığı) uygulamalarda gelir.
   Diğerlerinde en güncel sürümü indir ya da sürüm ID'sini elle gir.
 - Uygulama zaten kuruluysa, eski sürümü indirmeden önce silmen gerekebilir.
-- İndirme isteği gönderildikten sonra ilerleme ana ekranda görünür; uygulama içinde takip edilmez.
+- Eski kod imzalı sürümler (yaklaşık 2018 öncesi) iOS 15 ve sonrasında kurulamaz (`0xe8008029`); BaklavaStore bunu önceden gösterir.
+- Tam satın alma geçmişi Apple ID girişi gerektirir; BaklavaStore giriş yapmaz, cihazdaki kaydı gösterir.
 
 ## Sürüm geçmişi
 
+- **1.5:** Yeni arayüz (sekmeler, uygulama sayfası, ayarlar). Güncellemeler. App Store sürüm geçmişi (notlar ve tarihler). Kod imzası kontrolü ve eski imza uyarısı. Sürüm ayrıntıları ve filtreler. Değerlendirmeler ve yorumlar (her ülkeden; yıldız verme ve yorum yazma). İlerleme kartı ve kurulum takibi. Satın Alınanlar'da kaldırılanlar filtresi. Endonezce (teşekkürler @gasanmaunduh). Tarih biçimi `1 Ocak 2000`.
 - **1.4.1:** Hata düzeltmeleri. Kurulum isteğine App Store'un verdiği cevap artık okunuyor; hata varsa gerçek hata gösteriliyor ve günlüğe yazılıyor. Eski uygulamaların (CFBundleShortVersionString olmayan, ör. 32-bit dönemi) sürüm numaraları artık okunuyor; "son N bayt" isteğini desteklemeyen sunucular ve farklı düzendeki eski paketler için yedek yollar eklendi. "Bilinmeyen sürüm" satırları nedenini gösteriyor; aşağı çekince ya da "Tekrar dene" ile yeniden sorulabiliyor. Bir sürüm IPA olarak indirilince bilgisi paketten öğrenilip listeye yazılıyor. IPA indirmede yer kontrolü. Günlük dosyası dolunca son kayıtlar korunuyor.
 - **1.4:** App Store'da arama. Favori uygulamalar ve favori sürümler. Sürüm listesi doğrudan iTunes'tan (build, ID, yükleme tarihi, boyut). Seçilen sürümü IPA olarak indirme. Satın Alınanlar listesi.
 - **1.3:** IPA Kütüphanesi ve IPA ayrıntıları (metadata). İngilizce dil desteği.
@@ -191,7 +226,17 @@ GPL-3.0. İndirme yöntemi [MuffinStore](https://github.com/mineek/MuffinStore) 
 ## English
 
 BaklavaStore is an iOS app for TrollStore and jailbroken devices that downloads **older versions of App Store apps**.
-It is written in Objective-C and built entirely on-device with Nyxian. The UI is available in English and Turkish.
+It is written in Objective-C and built entirely on-device with Nyxian. The UI is available in English, Turkish and Indonesian.
+
+**New in 1.5**
+- 🧭 New UI: tabs (Apps, Updates, Library, Settings) and an App Store-like **app page**.
+- 🔄 **Updates** for apps you keep on older versions, with the latest version's date and notes.
+- 📜 **Version history** from the App Store with notes and dates, matched to the versions still on Apple's server.
+- ✍️ **Code signature check** for every version, read from the end of the package (no full download); old-signature
+  versions that iOS 15+ refuses (`0xe8008029`) are flagged in advance.
+- 🔎 Version **details** (compatibility, signature, Xcode/SDK, languages) and **filters** (compatibility, architecture, year, favorites, sort).
+- ⭐ **Ratings & reviews** from any country's App Store; give stars and write reviews from inside BaklavaStore.
+- 📶 Downloads and installs show progress in a small banner at the top.
 
 **Features**
 - ⏪ **Download older versions** of App Store apps: pick from a version list, enter a version ID manually, or get the latest version.
@@ -206,7 +251,7 @@ It is written in Objective-C and built entirely on-device with Nyxian. The UI is
 - 📦 **Download any version as IPA** (encrypted, works with your Apple ID), saved to the IPA Library.
 - 🛍️ **Purchased Apps**: read from the App Store's own records on the device (no Apple server login), so you can
   find apps you deleted and download any version of them.
-- 🌐 **Languages**: English and Turkish. Choose from the globe menu or follow the device language.
+- 🌐 **Languages**: English, Turkish and Indonesian (thanks @gasanmaunduh). Choose in Settings or follow the device language.
 
 **Notes**
 - Downloads use the Apple ID already signed in to the App Store on your device; there is no login inside the app.

@@ -101,3 +101,46 @@ NSString *BSL(NSString *key)
 	if (key.length == 0) return key;
 	return [BSLocalization lookup:key];
 }
+
+// Tarihler "1 Ocak 2000" biçiminde, ay adı uygulamanın diliyle yazılır.
+static NSDateFormatter *BSDateFormatterFor(BOOL utc, int withTime)   // 0: gün, 1: saat:dakika, 2: saniyeli
+{
+	static NSMutableDictionary<NSString *, NSDateFormatter *> *cache;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+	NSString *language = [BSLocalization currentLanguage] ?: @"en";
+	NSString *key = [NSString stringWithFormat:@"%@|%d|%d", language, utc, withTime];
+	@synchronized (cache) {
+		NSDateFormatter *f = cache[key];
+		if (f) return f;
+		f = [NSDateFormatter new];
+		NSDictionary *locales = @{@"tr": @"tr_TR", @"en": @"en_GB", @"id": @"id_ID"};
+		f.locale = [NSLocale localeWithLocaleIdentifier:locales[language] ?: language];
+		f.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+		f.timeZone = utc ? [NSTimeZone timeZoneForSecondsFromGMT:0] : [NSTimeZone localTimeZone];
+		f.dateFormat = withTime == 2 ? @"d MMMM yyyy HH:mm:ss" : (withTime ? @"d MMMM yyyy HH:mm" : @"d MMMM yyyy");
+		cache[key] = f;
+		return f;
+	}
+}
+
+NSString *BSDateText(NSDate *date)
+{
+	if (![date isKindOfClass:[NSDate class]]) return nil;
+	NSDateFormatter *f = BSDateFormatterFor(YES, 0);
+	@synchronized (f) { return [f stringFromDate:date]; }
+}
+
+NSString *BSLocalDateText(NSDate *date, BOOL withTime)
+{
+	if (![date isKindOfClass:[NSDate class]]) return nil;
+	NSDateFormatter *f = BSDateFormatterFor(NO, withTime ? 1 : 0);
+	@synchronized (f) { return [f stringFromDate:date]; }
+}
+
+NSString *BSDateTimeText(NSDate *date)
+{
+	if (![date isKindOfClass:[NSDate class]]) return nil;
+	NSDateFormatter *f = BSDateFormatterFor(NO, 2);
+	@synchronized (f) { return [f stringFromDate:date]; }
+}

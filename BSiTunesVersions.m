@@ -5,7 +5,10 @@
 #import <objc/runtime.h>
 #import "BSRemoteZip.h"
 #import "BSZipReader.h"
+#import "BSCompat.h"
+#import "BSCodeSign.h"
 #import <UIKit/UIKit.h>
+#import <sys/sysctl.h>
 
 // StoreServices / iTunesStore (gizli). Sınıflar çalışma anında bulunur.
 @interface SSMutableURLRequestProperties : NSObject
@@ -47,14 +50,203 @@
 - (NSString *)guid;
 @end
 
+static NSString *BSMachineModel(void);
+
+#pragma mark - Kod imzası kontrolü (akış hâlinde)
+
+// Tarayıcının sonucunu sürüm bilgisine eklenecek alanlara çevirir (imza bulunamadıysa nil).
+static NSDictionary *BSSignatureFields(BSCSScanner *scanner)
+{
+	BSCodeSignInfo info;
+	if (BSCSScannerResult(scanner, &info) != 0) return nil;
+	return @{ @"sigChecked": @YES,
+	          @"sigModern": @(BSCodeSignIsModern(&info) == 1),
+	          @"sigCDVersion": @(info.cdVersion),
+	          @"sigEntitlements": @(info.hasEntitlements != 0),
+	          @"sigDER": @(info.hasDEREntitlements != 0) };
+}
+
+static int BSScannerSink(void *context, const uint8_t *data, size_t length)
+{
+	BSCSScanner *scanner = context;
+	BSCSScannerFeed(scanner, data, length);
+	return BSCSScannerFinished(scanner);
+}
+
+// Uzaktaki IPA'dan çalıştırılabilir dosyanın sıkıştırılmış verisini indirir, indirirken açar ve imzayı okur.
+// İmza dosyanın sonunda olduğu için dosyanın (sıkıştırılmış) tamamı gelir ama hiçbir şey diske yazılmaz.
+@interface BSSignatureFetch : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, assign) BSCSScanner *scanner;
+@property (nonatomic, assign) BSZipInflater *inflater;   // NULL: sıkıştırmasız (stored)
+@property (nonatomic, strong) NSMutableData *headerBuffer;
+@property (nonatomic, assign) int64_t headerLength;      // -1: henüz bilinmiyor
+@property (nonatomic, assign) uint64_t remaining;        // açılacak sıkıştırılmış bayt
+@property (nonatomic, assign) uint64_t compressedSize;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, copy) void (^progress)(long long done, long long total);
+@property (nonatomic, copy) void (^completion)(NSDictionary *fields, NSString *problem);
+@end
+
+static BSSignatureFetch *BSCurrentSignatureFetch;
+
+@implementation BSSignatureFetch
+
+- (void)startURL:(NSString *)url from:(uint64_t)start to:(uint64_t)end
+{
+	self.headerLength = -1;
+	self.headerBuffer = [NSMutableData data];
+	NSOperationQueue *queue = [NSOperationQueue new];
+	queue.maxConcurrentOperationCount = 1;
+	self.session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration] delegate:self delegateQueue:queue];
+	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+	[request setValue:[NSString stringWithFormat:@"bytes=%llu-%llu", start, end] forHTTPHeaderField:@"Range"];
+	request.timeoutInterval = 60;   // bekleme süresi (indirme süresi değil)
+	[[self.session dataTaskWithRequest:request] resume];
+}
+
+- (void)feed:(const uint8_t *)bytes length:(size_t)length
+{
+	if (self.finished || length == 0) return;
+	if (length > self.remaining) length = (size_t)self.remaining;
+	self.remaining -= length;
+	BOOL done = NO;
+	if (self.inflater) {
+		int r = BSZipInflaterFeed(self.inflater, bytes, length, BSScannerSink, self.scanner);
+		if (r != 0) done = YES;
+	} else {
+		BSCSScannerFeed(self.scanner, bytes, length);
+		done = BSCSScannerFinished(self.scanner);
+	}
+	if (self.remaining == 0) done = YES;
+	if (done) [self finishWithProblem:nil];
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
+{
+	NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+	if (status != 206) {
+		completionHandler(NSURLSessionResponseCancel);
+		[self finishWithProblem:BSLF(@"Apple's file server returned an error (HTTP %ld).", (long)status)];
+		return;
+	}
+	completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data
+{
+	[data enumerateByteRangesUsingBlock:^(const void *bytes, NSRange range, BOOL *stop) {
+		if (self.finished) { *stop = YES; return; }
+		const uint8_t *p = bytes;
+		size_t n = range.length;
+		if (self.headerLength < 0) {
+			// Önce zip'in yerel başlığı gelir (ad + ek alan); verinin nerede başladığı ondan anlaşılır.
+			[self.headerBuffer appendBytes:p length:n];
+			if (self.headerBuffer.length < 30) return;
+			int64_t hl = BSRZLocalHeaderLength(self.headerBuffer.bytes, self.headerBuffer.length);
+			if (hl < 0) { [self finishWithProblem:BSL(@"This version's package couldn't be read.")]; *stop = YES; return; }
+			if ((int64_t)self.headerBuffer.length < hl) return;
+			self.headerLength = hl;
+			NSData *rest = [self.headerBuffer subdataWithRange:NSMakeRange((NSUInteger)hl, self.headerBuffer.length - (NSUInteger)hl)];
+			self.headerBuffer = nil;
+			[self feed:rest.bytes length:rest.length];
+		} else {
+			[self feed:p length:n];
+		}
+	}];
+	if (self.progress && !self.finished) {
+		long long done = (long long)(self.compressedSize - self.remaining);
+		void (^progress)(long long, long long) = self.progress;
+		long long total = (long long)self.compressedSize;
+		dispatch_async(dispatch_get_main_queue(), ^{ progress(done, total); });
+	}
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
+{
+	if (self.finished) return;
+	if (self.cancelled) { [self finishWithProblem:nil]; return; }
+	[self finishWithProblem:error ? BSL(@"Couldn't connect to Apple's file server.") : nil];
+}
+
+- (void)finishWithProblem:(NSString *)problem
+{
+	if (self.finished) return;
+	self.finished = YES;
+	NSDictionary *fields = (problem || self.cancelled) ? nil : BSSignatureFields(self.scanner);
+	if (!fields && !problem && !self.cancelled) problem = BSL(@"The code signature couldn't be read.");
+	BSCSScannerFree(self.scanner); self.scanner = NULL;
+	BSZipInflaterFree(self.inflater); self.inflater = NULL;
+	[self.session invalidateAndCancel];   // oturum temsilciyi bırakır
+	void (^completion)(NSDictionary *, NSString *) = self.completion;
+	BOOL cancelled = self.cancelled;
+	self.completion = nil;
+	self.progress = nil;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (BSCurrentSignatureFetch == self) BSCurrentSignatureFetch = nil;
+		// İptal edildiyse ikisi de nil
+		if (completion) completion(fields, cancelled ? nil : problem);
+	});
+}
+
+@end
+
 @implementation BSiTunesVersions
 
 #pragma mark - Günlük
 
+// Günlüğe yazma sırası: tüm yazmalar ve okumalar aynı sıradan geçer.
+static dispatch_queue_t BSLogQueue(void)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ queue = dispatch_queue_create("BaklavaStore.log", DISPATCH_QUEUE_SERIAL); });
+	return queue;
+}
+
++ (NSString *)prepareLogForSharing
+{
+	__block NSString *result = nil;
+	dispatch_sync(BSLogQueue(), ^{
+		NSData *log = [NSData dataWithContentsOfFile:[self logPath]];
+		NSDictionary *bundle = [NSBundle mainBundle].infoDictionary;
+		NSMutableString *header = [NSMutableString string];
+		[header appendFormat:@"BaklavaStore %@ (%@)\n", bundle[@"CFBundleShortVersionString"] ?: @"?", bundle[@"CFBundleVersion"] ?: @"?"];
+		[header appendFormat:@"iOS %@ · %@ · %@\n", [UIDevice currentDevice].systemVersion, BSMachineModel(),
+		                    [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad ? @"iPad" : @"iPhone"];
+		[header appendFormat:@"%@: %@\n\n", BSL(@"Shared"), [NSISO8601DateFormatter stringFromDate:[NSDate date] timeZone:[NSTimeZone localTimeZone] formatOptions:NSISO8601DateFormatWithInternetDateTime]];
+		NSMutableData *data = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+		if (log.length) [data appendData:log];
+		else [data appendData:[BSL(@"(The log is empty.)") dataUsingEncoding:NSUTF8StringEncoding]];
+		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"BaklavaStore-log.txt"];
+		if ([data writeToFile:path atomically:YES]) result = path;
+	});
+	return result;
+}
+
++ (void)clearLog
+{
+	dispatch_sync(BSLogQueue(), ^{
+		[[NSFileManager defaultManager] removeItemAtPath:[self logPath] error:nil];
+	});
+}
+
 + (NSString *)logPath
 {
 	// IPA Kütüphanesi ile aynı klasör: Documents/BaklavaStore
-	return [[BSIPALibrary directory].stringByDeletingLastPathComponent stringByAppendingPathComponent:@"itunes-log.txt"];
+	NSString *folder = [BSIPALibrary directory].stringByDeletingLastPathComponent;
+	NSString *path = [folder stringByAppendingPathComponent:@"BaklavaStore-log.txt"];
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		// 1.5 öncesi adı itunes-log.txt idi: eski kayıtlar kaybolmasın diye yeni adla taşınır.
+		NSString *old = [folder stringByAppendingPathComponent:@"itunes-log.txt"];
+		NSFileManager *fm = [NSFileManager defaultManager];
+		if (![fm fileExistsAtPath:old]) return;
+		if (![fm fileExistsAtPath:path]) [fm moveItemAtPath:old toPath:path error:nil];
+		else [fm removeItemAtPath:old error:nil];
+	});
+	return path;
 }
 
 + (void)log:(NSString *)format, ...
@@ -64,14 +256,13 @@
 	NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
 	va_end(args);
 
-	static dispatch_queue_t queue;
 	static NSDateFormatter *formatter;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		queue = dispatch_queue_create("BaklavaStore.itunes-log", DISPATCH_QUEUE_SERIAL);
 		formatter = [NSDateFormatter new];
 		formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
 	});
+	dispatch_queue_t queue = BSLogQueue();
 	NSString *stamped = [NSString stringWithFormat:@"[%@] %@\n", [formatter stringFromDate:[NSDate date]], line];
 	dispatch_async(queue, ^{
 		NSString *path = [self logPath];
@@ -242,15 +433,32 @@ static NSString *BSValidGUID(id value)
 
 typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 
+// headers içinde bu anahtar varsa cevap çözülmez: {kBSRawResponseKey: NSData, @"status": NSNumber} olarak verilir.
+static NSString *const kBSRawResponseKey = @"BS-Raw-Response";
+// headers içinde bu anahtar varsa istek bu yöntemle (ör. GET) gönderilir; başlık olarak gitmez.
+static NSString *const kBSMethodKey = @"BS-HTTP-Method";
+
 // Tek bir deneme: properties hazırlanır, itunesstored'a gönderilir, cevap plist olarak döner.
 + (void)sendAttempt:(NSString *)name configure:(void (^)(SSMutableURLRequestProperties *p))configure body:(NSData *)body completion:(BSAttemptCompletion)completion
 {
+	[self sendAttempt:name configure:configure headers:nil body:body completion:completion];
+}
+
+// headers: isteğe eklenecek başlıklar (ör. taklit edilen User-Agent)
++ (void)sendAttempt:(NSString *)name configure:(void (^)(SSMutableURLRequestProperties *p))configure headers:(NSDictionary *)extraHeaders body:(NSData *)body completion:(BSAttemptCompletion)completion
+{
+	BOOL wantsRaw = extraHeaders[kBSRawResponseKey] != nil;
 	SSMutableURLRequestProperties *properties = [[NSClassFromString(@"SSMutableURLRequestProperties") alloc] init];
 	@try {
 		configure(properties);
-		[properties setHTTPMethod:@"POST"];
-		[properties setHTTPBody:body];
-		[properties setHTTPHeaders:@{@"Content-Type": @"application/x-apple-plist"}];
+		NSString *method = [extraHeaders[kBSMethodKey] isKindOfClass:[NSString class]] ? extraHeaders[kBSMethodKey] : @"POST";
+		[properties setHTTPMethod:method];
+		if (![method isEqualToString:@"GET"]) [properties setHTTPBody:body];
+		NSMutableDictionary *headers = [NSMutableDictionary dictionaryWithObject:@"application/x-apple-plist" forKey:@"Content-Type"];
+		if (extraHeaders.count) [headers addEntriesFromDictionary:extraHeaders];
+		[headers removeObjectForKey:kBSRawResponseKey];   // gönderilmez; sadece cevabın ham verilmesini ister
+		[headers removeObjectForKey:kBSMethodKey];
+		[properties setHTTPHeaders:headers];
 		[properties setITunesStoreRequest:YES];
 		[properties setShouldSendSecureToken:YES];      // hesap anahtarı (X-Token)
 		[properties setShouldAddKBSyncData:YES];        // kbsync: indirme isteklerinde gerekli
@@ -296,11 +504,17 @@ typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 			long long status = [response respondsToSelector:@selector(statusCode)] ? [response statusCode] : -1;
 			NSData *data = [response respondsToSelector:@selector(bodyData)] ? [response bodyData] : nil;
 			[self log:@"%@: HTTP %lld, %lu bayt", name, status, (unsigned long)data.length];
+			if (wantsRaw) { finish(@{kBSRawResponseKey: data ?: [NSData data], @"status": @(status)}, nil); return; }
 			if (status != 200 && data.length) {
 				NSString *preview = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)400))] encoding:NSUTF8StringEncoding];
 				[self log:@"%@: cevabın başı: %@", name, preview ?: @"(metin değil)"];
 			}
 			id plist = data.length ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil] : nil;
+			// Bazı adresler (satın alma geçmişi gibi) plist yerine JSON döndürür.
+			if (![plist isKindOfClass:[NSDictionary class]] && data.length) {
+				id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+				if ([json isKindOfClass:[NSDictionary class]]) plist = json;
+			}
 			if (![plist isKindOfClass:[NSDictionary class]]) {
 				NSString *preview = data.length ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)600))] encoding:NSUTF8StringEncoding] : @"(boş)";
 				[self log:@"%@: cevap plist değil: %@", name, preview ?: @"(okunamadı)"];
@@ -313,6 +527,27 @@ typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 		[self log:@"%@: başlatılamadı: %@", name, e.reason];
 		finish(nil, e.reason);
 	}
+}
+
++ (void)sendStoreRequest:(NSString *)name URL:(NSURL *)url method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)body
+              completion:(void (^)(NSInteger, NSData *, NSString *))completion
+{
+	if (![self loadFrameworks]) {
+		dispatch_async(dispatch_get_main_queue(), ^{ completion(0, nil, BSL(@"This iOS version doesn't support the request.")); });
+		return;
+	}
+	NSMutableDictionary *all = [NSMutableDictionary dictionaryWithDictionary:headers ?: @{}];
+	all[kBSRawResponseKey] = @"1";
+	all[kBSMethodKey] = method.length ? method : @"GET";
+	[self sendAttempt:name configure:^(SSMutableURLRequestProperties *p) { [p setURL:url]; } headers:all body:body completion:^(NSDictionary *plist, NSString *problem) {
+		NSData *data = [plist[kBSRawResponseKey] isKindOfClass:[NSData class]] ? plist[kBSRawResponseKey] : nil;
+		NSInteger status = [plist[@"status"] integerValue];
+		if (data.length) {
+			NSString *preview = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)800))] encoding:NSUTF8StringEncoding];
+			[self log:@"%@: cevap: %@", name, preview ?: @"(metin değil)"];
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{ completion(status, data, problem); });
+	}];
 }
 
 // Cevaptan sürüm listesi; yoksa nedenini döndürür.
@@ -382,6 +617,68 @@ typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 	return [NSPropertyListSerialization dataWithPropertyList:payload format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
 }
 
+// Apple, sürüm listesini isteyen cihazın iOS sürümüne göre kısaltıyor: eski iOS'tan gelen istekte
+// liste o cihazla uyumlu son sürümde bitiyor. Yeni sürümleri de görmek için liste bir kez de
+// daha yeni bir iOS'un App Store'u gibi istenir (AppStoreTroller'ın yaptığı gibi) ve iki liste birleştirilir.
+static NSString *const kBSSpoofedOS = @"26.2";
+static NSString *const kBSSpoofedBuild = @"23C55";
+
+static NSString *BSMachineModel(void)
+{
+	char machine[64] = {0};
+	size_t size = sizeof(machine) - 1;
+	if (sysctlbyname("hw.machine", machine, &size, NULL, 0) != 0 || !machine[0]) return [UIDevice currentDevice].model;
+	return [NSString stringWithUTF8String:machine];
+}
+
+// App Store servisinin kendi User-Agent'ı (StoreServices). Bulunamazsa nil.
+static NSString *BSSystemStoreUserAgent(void)
+{
+	NSString *(*defaultAgent)(void) = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "SSVDefaultUserAgent");
+	if (!defaultAgent) return nil;
+	@try {
+		id agent = defaultAgent();
+		return [agent isKindOfClass:[NSString class]] && [agent length] ? agent : nil;
+	} @catch (NSException *e) { return nil; }
+}
+
++ (NSDictionary *)newerOSHeaders
+{
+	static NSDictionary *headers;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		// Mümkünse gerçek başlık kullanılır ve sadece iOS sürümü ile build numarası değiştirilir:
+		// başlığın geri kalanı cihazınkiyle aynı kalınca Apple'ın oturum kontrolüne takılmaz.
+		NSString *agent = BSSystemStoreUserAgent();
+		NSString *source = @"StoreServices";
+		if (agent) {
+			NSRegularExpression *os = [NSRegularExpression regularExpressionWithPattern:@"iOS/[0-9.]+" options:0 error:nil];
+			NSRegularExpression *build = [NSRegularExpression regularExpressionWithPattern:@"build/[0-9A-Za-z]+" options:0 error:nil];
+			NSString *changed = [os stringByReplacingMatchesInString:agent options:0 range:NSMakeRange(0, agent.length) withTemplate:[@"iOS/" stringByAppendingString:kBSSpoofedOS]];
+			changed = [build stringByReplacingMatchesInString:changed options:0 range:NSMakeRange(0, changed.length) withTemplate:[@"build/" stringByAppendingString:kBSSpoofedBuild]];
+			if ([changed isEqualToString:agent]) agent = nil;   // içinde iOS sürümü yoksa işe yaramaz
+			else agent = changed;
+		}
+		if (!agent) {
+			source = @"elle";
+			agent = [NSString stringWithFormat:@"AppStore/3.0 iOS/%@ model/%@ build/%@ (%d; dt:0) AMS/1",
+			         kBSSpoofedOS, BSMachineModel(), kBSSpoofedBuild,
+			         [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad ? 5 : 4];
+		}
+		[self log:@"yeni iOS User-Agent (%@): %@", source, agent];
+		headers = @{@"User-Agent": agent};
+	});
+	return headers;
+}
+
+// Sadece "yeni iOS gibi" istenen listede gelen sürümler (uygulama ID'sine göre).
+static NSMutableDictionary<NSNumber *, NSSet<NSNumber *> *> *BSNewerOnlyVersions;
+
++ (BOOL)isNewerOSOnlyVersion:(long long)versionId appId:(long long)appId
+{
+	@synchronized (self) { return [BSNewerOnlyVersions[@(appId)] containsObject:@(versionId)]; }
+}
+
 + (void)fetchVersionIdsForAppId:(long long)appId completion:(void (^)(NSArray<NSNumber *> *, NSString *, long long, NSString *))completion
 {
 	void (^done)(NSArray *, NSString *, long long, NSString *) = ^(NSArray *ids, NSString *latest, long long latestId, NSString *problem) {
@@ -408,7 +705,30 @@ typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 			@[@"volumeStore", [^(SSMutableURLRequestProperties *p) { [p setURL:[NSURL URLWithString:volumeURL]]; } copy]],
 			@[@"redownload", [^(SSMutableURLRequestProperties *p) { [p setURL:[NSURL URLWithString:redownloadURL]]; } copy]],
 		];
-		[self runAttempts:attempts index:0 body:body firstProblem:nil done:done];
+		[self runAttempts:attempts index:0 body:body firstProblem:nil done:^(NSArray *ids, NSString *latest, long long latestId, NSString *problem) {
+			if (!ids.count) { done(ids, latest, latestId, problem); return; }
+			// Bu cihaz zaten yeniyse taklide gerek yok.
+			if ([[UIDevice currentDevice].systemVersion compare:kBSSpoofedOS options:NSNumericSearch] != NSOrderedAscending) { done(ids, latest, latestId, nil); return; }
+			NSString *name = [NSString stringWithFormat:@"volumeStore (iOS %@ gibi)", kBSSpoofedOS];
+			[self sendAttempt:name configure:^(SSMutableURLRequestProperties *p) { [p setURL:[NSURL URLWithString:volumeURL]]; }
+			          headers:[self newerOSHeaders] body:body completion:^(NSDictionary *plist, NSString *spoofProblem) {
+				NSString *newLatest = nil; long long newLatestId = 0; NSString *reason = nil;
+				NSArray *more = plist ? [self versionIdsFromPlist:plist name:name latest:&newLatest latestId:&newLatestId problem:&reason] : nil;
+				NSMutableOrderedSet *merged = [NSMutableOrderedSet orderedSetWithArray:ids];
+				[merged addObjectsFromArray:more ?: @[]];
+				NSUInteger added = merged.count - ids.count;
+				NSMutableSet *extra = [NSMutableSet setWithArray:more ?: @[]];
+				[extra minusSet:[NSSet setWithArray:ids]];
+				if (newLatestId > 0 && ![ids containsObject:@(newLatestId)]) [extra addObject:@(newLatestId)];
+				@synchronized (self) {
+					if (!BSNewerOnlyVersions) BSNewerOnlyVersions = [NSMutableDictionary dictionary];
+					BSNewerOnlyVersions[@(appId)] = extra;
+				}
+				[self log:@"%@: %lu yeni sürüm eklendi%@", name, (unsigned long)added, more ? @"" : [NSString stringWithFormat:@" (liste alınamadı: %@)", spoofProblem ?: reason ?: @"?"]];
+				if (added > 0 && newLatestId > latestId) done(merged.array, newLatest, newLatestId, nil);
+				else done(merged.array, latest, latestId, nil);
+			}];
+		}];
 	});
 }
 
@@ -425,25 +745,55 @@ typedef void (^BSAttemptCompletion)(NSDictionary *plist, NSString *problem);
 		if (![self loadFrameworks]) { done(nil, BSL(@"Couldn't load StoreServices.")); return; }
 		NSString *guid = [self cachedGUID];
 		NSString *url = [NSString stringWithFormat:@"https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=%@", guid];
-		[self sendAttempt:[NSString stringWithFormat:@"sürüm %lld", versionId] configure:^(SSMutableURLRequestProperties *p) {
-			[p setURL:[NSURL URLWithString:url]];
-		} body:[self bodyForAppId:appId versionId:versionId guid:guid] completion:^(NSDictionary *plist, NSString *problem) {
-			NSArray *songs = [plist[@"songList"] isKindOfClass:[NSArray class]] ? plist[@"songList"] : nil;
-			NSDictionary *item = [songs.firstObject isKindOfClass:[NSDictionary class]] ? songs.firstObject : nil;
-			if (item) {
+		NSData *body = [self bodyForAppId:appId versionId:versionId guid:guid];
+		BOOL olderDevice = [[UIDevice currentDevice].systemVersion compare:kBSSpoofedOS options:NSNumericSearch] == NSOrderedAscending;
+		// Önce normal istek; Apple sürümü vermezse ya da yerine bu cihazla uyumlu başka bir sürümü verirse
+		// (yeni iOS isteyen sürümlerde olur) istek daha yeni bir iOS'un App Store'u gibi tekrarlanır.
+		__block void (^attempt)(BOOL);
+		__block __weak void (^weakAttempt)(BOOL);
+		__block NSString *firstProblem = nil;
+		attempt = ^(BOOL spoof) {
+			NSString *name = spoof ? [NSString stringWithFormat:@"sürüm %lld (iOS %@ gibi)", versionId, kBSSpoofedOS] : [NSString stringWithFormat:@"sürüm %lld", versionId];
+			[self sendAttempt:name configure:^(SSMutableURLRequestProperties *p) {
+				[p setURL:[NSURL URLWithString:url]];
+			} headers:spoof ? [self newerOSHeaders] : nil body:body completion:^(NSDictionary *plist, NSString *problem) {
+				NSArray *songs = [plist[@"songList"] isKindOfClass:[NSArray class]] ? plist[@"songList"] : nil;
+				NSDictionary *item = [songs.firstObject isKindOfClass:[NSDictionary class]] ? songs.firstObject : nil;
 				NSDictionary *meta = [item[@"metadata"] isKindOfClass:[NSDictionary class]] ? item[@"metadata"] : nil;
 				id returned = meta[@"softwareVersionExternalIdentifier"];
-				if (versionId > 0 && [returned respondsToSelector:@selector(longLongValue)] && [returned longLongValue] != versionId)
-					[self log:@"sürüm %lld: Apple farklı bir sürüm kaydı döndürdü (%@)", versionId, returned];
-				if (![item[@"URL"] isKindOfClass:[NSString class]])
-					[self log:@"sürüm %lld: kayıtta indirme adresi yok (anahtarlar: %@)", versionId, [[item.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]];
-				done(item, nil);
-				return;
-			}
-			NSString *reason = problem;
-			if (plist) [self versionIdsFromPlist:plist name:[NSString stringWithFormat:@"sürüm %lld", versionId] latest:NULL latestId:NULL problem:&reason];
-			done(nil, reason ?: BSL(@"The App Store didn't return this version."));
-		}];
+				BOOL mismatch = item && versionId > 0 && [returned respondsToSelector:@selector(longLongValue)] && [returned longLongValue] != versionId;
+				if (mismatch) [self log:@"%@: Apple farklı bir sürüm kaydı döndürdü (%@)", name, returned];
+				if ((!item || mismatch) && !spoof && olderDevice && versionId > 0) {
+					void (^again)(BOOL) = weakAttempt;
+					if (!item) {
+						NSString *reason = problem;
+						if (plist) [self versionIdsFromPlist:plist name:name latest:NULL latestId:NULL problem:&reason];
+						firstProblem = reason;
+					}
+					if (again) { again(YES); return; }
+				}
+				// Taklitli istek de olmadıysa: bu sürüm sadece yeni iOS'lu cihazlara veriliyor demektir.
+				if (spoof && (!item || mismatch) && [self isNewerOSOnlyVersion:versionId appId:appId]) {
+					[self log:@"%@: ayrıntı alınamadı (ilk deneme: %@)", name, firstProblem ?: @"başka sürüm döndü"];
+					done(nil, BSL(@"Apple gives this version's details only to devices with a newer iOS. You can still download it by its ID."));
+					attempt = nil;
+					return;
+				}
+				if (item) {
+					if (![item[@"URL"] isKindOfClass:[NSString class]])
+						[self log:@"%@: kayıtta indirme adresi yok (anahtarlar: %@)", name, [[item.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]];
+					done(item, nil);
+					attempt = nil;
+					return;
+				}
+				NSString *reason = problem;
+				if (plist) [self versionIdsFromPlist:plist name:name latest:NULL latestId:NULL problem:&reason];
+				done(nil, reason ?: BSL(@"The App Store didn't return this version."));
+				attempt = nil;
+			}];
+		};
+		weakAttempt = attempt;
+		attempt(NO);
 	});
 }
 
@@ -512,7 +862,88 @@ static NSString *BSFileServerProblem(NSInteger status)
 	return BSLF(@"Apple's file server returned an error (HTTP %ld).", (long)status);
 }
 
-+ (NSDictionary *)readRemoteInfoPlist:(NSString *)url versionId:(long long)versionId problem:(NSString **)problem
+// Ana uygulamanın çalıştırılabilir dosyasının zip içindeki adı:
+// Info.plist ile aynı klasör + CFBundleExecutable (yoksa ".app" klasörünün adı).
+static NSData *BSExecutableEntryName(NSData *cd, BSRZEntry plistEntry, NSDictionary *plist)
+{
+	if ((uint64_t)plistEntry.nameOffset + plistEntry.nameLength > cd.length || plistEntry.nameLength == 0) return nil;
+	NSString *plistName = [[NSString alloc] initWithBytes:(const uint8_t *)cd.bytes + plistEntry.nameOffset length:plistEntry.nameLength encoding:NSUTF8StringEncoding];
+	NSRange slash = [plistName rangeOfString:@"/" options:NSBackwardsSearch];
+	if (!plistName || slash.location == NSNotFound) return nil;
+	NSString *folder = [plistName substringToIndex:slash.location];   // ".../X.app"
+	id executable = plist[@"CFBundleExecutable"];
+	NSString *exe = [executable isKindOfClass:[NSString class]] && [executable length] ? executable : [[folder lastPathComponent] stringByDeletingPathExtension];
+	if (!exe.length || [exe containsString:@"/"]) return nil;
+	return [[NSString stringWithFormat:@"%@/%@", folder, exe] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+// Uygulamanın dilleri: ".app" klasörünün hemen altındaki "<dil>.lproj" klasörleri (zip dizininden, indirmeden).
+static NSArray<NSString *> *BSBundleLanguages(NSData *cd, BSRZEntry plistEntry)
+{
+	if ((uint64_t)plistEntry.nameOffset + plistEntry.nameLength > cd.length) return nil;
+	NSString *plistName = [[NSString alloc] initWithBytes:(const uint8_t *)cd.bytes + plistEntry.nameOffset length:plistEntry.nameLength encoding:NSUTF8StringEncoding];
+	NSRange slash = [plistName rangeOfString:@"/" options:NSBackwardsSearch];
+	if (!plistName || slash.location == NSNotFound) return nil;
+	NSString *prefix = [[plistName substringToIndex:slash.location] stringByAppendingString:@"/"];
+	NSMutableOrderedSet *found = [NSMutableOrderedSet orderedSet];
+	const uint8_t *p = cd.bytes, *end = p + cd.length;
+	while (p + 46 <= end && p[0] == 0x50 && p[1] == 0x4b && p[2] == 0x01 && p[3] == 0x02) {
+		uint16_t nameLength = (uint16_t)(p[28] | (p[29] << 8)), extraLength = (uint16_t)(p[30] | (p[31] << 8)), commentLength = (uint16_t)(p[32] | (p[33] << 8));
+		if (p + 46 + nameLength > end) break;
+		NSString *name = [[NSString alloc] initWithBytes:p + 46 length:nameLength encoding:NSUTF8StringEncoding];
+		if ([name hasPrefix:prefix]) {
+			NSString *rest = [name substringFromIndex:prefix.length];
+			NSRange cut = [rest rangeOfString:@".lproj/"];
+			if (cut.location != NSNotFound && cut.location > 0 && [[rest substringToIndex:cut.location] rangeOfString:@"/"].location == NSNotFound) {
+				NSString *code = [rest substringToIndex:cut.location];
+				if (![code isEqualToString:@"Base"]) [found addObject:code];
+			}
+		}
+		p += 46 + nameLength + extraLength + commentLength;
+		if (found.count > 200) break;
+	}
+	return found.array;
+}
+
+// Uyumluluk için çalıştırılabilir dosyanın sadece başını okur (32/64-bit). Hata ölümcül değildir.
+static const uint64_t kBSExecutablePrefix = 65536;
+
++ (NSDictionary *)readRemoteExecutableHeader:(NSString *)url cd:(NSData *)cd plistEntry:(BSRZEntry)plistEntry plist:(NSDictionary *)plist total:(long long)total versionId:(long long)versionId
+{
+	NSData *name = BSExecutableEntryName(cd, plistEntry, plist);
+	BSRZEntry exe;
+	if (!name || BSRZFindEntryNamed(cd.bytes, cd.length, name.bytes, name.length, &exe) != 0) {
+		[self log:@"sürüm %lld: çalıştırılabilir dosya bulunamadı", versionId];
+		return nil;
+	}
+	uint64_t want = MIN(exe.compressedSize, kBSExecutablePrefix);
+	if (want == 0 || exe.localOffset >= (uint64_t)total) return nil;
+	uint64_t last = MIN(exe.localOffset + 30 + 1024 + want, (uint64_t)total) - 1;
+	NSInteger status = 0;
+	NSData *chunk = BSRangeGET(url, [NSString stringWithFormat:@"%llu-%llu", exe.localOffset, last], NULL, &status);
+	int64_t headerLength = chunk ? BSRZLocalHeaderLength(chunk.bytes, chunk.length) : -1;
+	if (headerLength < 0 || (uint64_t)headerLength >= chunk.length) {
+		[self log:@"sürüm %lld: çalıştırılabilir dosyanın başı okunamadı (HTTP %ld)", versionId, (long)status];
+		return nil;
+	}
+	const uint8_t *raw = (const uint8_t *)chunk.bytes + headerLength;
+	size_t rawLength = (size_t)MIN((uint64_t)(chunk.length - (NSUInteger)headerLength), want);
+	NSDictionary *fields = nil;
+	if (exe.method == 0) {
+		fields = [BSCompat fieldsFromExecutablePrefix:raw length:rawLength];
+	} else if (exe.method == 8) {
+		uint8_t *out = NULL;
+		int64_t n = BSZipInflatePrefix(raw, rawLength, 262144, &out);
+		if (n > 0) fields = [BSCompat fieldsFromExecutablePrefix:out length:(size_t)n];
+		free(out);
+	}
+	if (!fields.count) [self log:@"sürüm %lld: mimari anlaşılamadı", versionId];
+	return fields;
+}
+
+// Uzaktaki IPA'nın zip dizinini ve ana uygulamanın Info.plist'ini okur.
+// Dönen: cd (NSData), entry (NSValue: BSRZEntry), plist (NSDictionary), total (NSNumber). Hata: nil.
++ (NSDictionary *)readRemotePackage:(NSString *)url versionId:(long long)versionId problem:(NSString **)problem
 {
 	long long total = 0;
 	NSInteger status = 0;
@@ -588,6 +1019,19 @@ static NSString *BSFileServerProblem(NSInteger status)
 	id plist = plistData ? [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:nil] : nil;
 	if (![plist isKindOfClass:[NSDictionary class]]) { [self log:@"sürüm %lld: Info.plist açılamadı", versionId]; if (problem) *problem = unreadable; return nil; }
 
+	return @{@"cd": cd, @"entry": [NSValue valueWithBytes:&entry objCType:@encode(BSRZEntry)], @"plist": plist, @"total": @(total)};
+}
+
++ (NSDictionary *)readRemoteInfoPlist:(NSString *)url versionId:(long long)versionId problem:(NSString **)problem
+{
+	NSDictionary *package = [self readRemotePackage:url versionId:versionId problem:problem];
+	if (!package) return nil;
+	NSData *cd = package[@"cd"];
+	NSDictionary *plist = package[@"plist"];
+	long long total = [package[@"total"] longLongValue];
+	BSRZEntry entry;
+	[package[@"entry"] getValue:&entry];
+
 	NSMutableDictionary *info = [NSMutableDictionary dictionary];
 	// Eski uygulamaların çoğunda CFBundleShortVersionString yok: o zaman sürüm numarası CFBundleVersion'dır.
 	id version = plist[@"CFBundleShortVersionString"] ?: plist[@"bundleShortVersionString"];
@@ -604,6 +1048,32 @@ static NSString *BSFileServerProblem(NSInteger status)
 	if (released) info[@"released"] = released;
 	info[@"size"] = @(total);
 	info[@"dateSource"] = @"infoplist";
+	// Uyumluluk: minimum iOS, cihaz ailesi ve 32/64-bit
+	[info addEntriesFromDictionary:[BSCompat fieldsFromInfoPlist:plist]];
+	NSDictionary *executable = [self readRemoteExecutableHeader:url cd:cd plistEntry:entry plist:plist total:total versionId:versionId];
+	if (executable.count) [info addEntriesFromDictionary:executable];
+	NSArray *languages = BSBundleLanguages(cd, entry);
+	if (languages.count) info[@"languages"] = languages;
+	// Kod imzası da build ve tarihle birlikte sorulur (sadece hızlı yollar; en fazla 8 MB).
+	// Hızlı yol olmazsa sigTried işaretlenir: elle kontrol (dosyanın tamamı) yine yapılabilir.
+	if ([self autoSignatureCheck]) {
+		NSData *exeName = BSExecutableEntryName(cd, entry, plist);
+		BSRZEntry exe;
+		NSDictionary *signature = nil;
+		uint64_t downloaded = 0;
+		if (exeName && BSRZFindEntryNamed(cd.bytes, cd.length, exeName.bytes, exeName.length, &exe) == 0 && (exe.method == 0 || exe.method == 8))
+			signature = [self fastSignatureForURL:url exe:exe total:(uint64_t)total versionId:versionId downloaded:&downloaded maxBytes:8ull * 1024 * 1024];
+		if (signature) {
+			[info addEntriesFromDictionary:signature];
+			[self log:@"imza: sürüm %lld · CodeDirectory v=%x · DER %@ · %@ (otomatik, %llu bayt)", versionId, [signature[@"sigCDVersion"] unsignedIntValue],
+			          [signature[@"sigDER"] boolValue] ? @"var" : @"yok", [signature[@"sigModern"] boolValue] ? @"iOS 15+ kurabilir" : @"ESKİ İMZA", downloaded];
+		} else {
+			info[@"sigTried"] = @YES;
+		}
+	}
+	// Eski imza kuralını gerçek kurulumlarla karşılaştırabilmek için derleme bilgisi log'a yazılır.
+	[self log:@"sürüm %lld: %@ · Xcode %@ (%@) · SDK %@ (%@) · tarih %@", versionId, info[@"version"] ?: @"?",
+	          info[@"DTXcode"] ?: @"-", info[@"DTXcodeBuild"] ?: @"-", info[@"DTSDKName"] ?: @"-", info[@"DTSDKBuild"] ?: @"-", released ?: @"-"];
 	return info;
 }
 
@@ -656,7 +1126,8 @@ static const NSInteger kBSMaxInfoRequests = 2;
 	NSString *key = [NSString stringWithFormat:@"%lld:%lld", appId, versionId];
 	NSDictionary *cached = [self cachedInfoForAppId:appId versionId:versionId];
 	// Info.plist'ten okunmamış (eski) ya da tarihi eksik kayıtlar bu oturumda bir kez daha sorulur.
-	if (cached && (([cached[@"dateSource"] isEqual:@"infoplist"] && cached[@"released"]) || [BSInfoFailed containsObject:key])) { completion(cached, nil); return; }
+	// 1.5: uyumluluk bilgisi olmayan eski kayıtlar da bir kez daha sorulur.
+	if (cached && ([self isInfoComplete:cached] || [BSInfoFailed containsObject:key])) { completion(cached, nil); return; }
 	if (!cached && [BSInfoFailed containsObject:key]) { completion(nil, BSInfoProblems[key] ?: BSL(@"iTunes didn't return information for this version.")); return; }
 	NSMutableArray *waiters = BSInfoWaiters[key];
 	if (waiters) { [waiters addObject:[completion copy]]; return; }
@@ -842,6 +1313,30 @@ static BOOL BSIsTemporaryProblem(NSString *problem)
 	if (entry.modified > 0) info[@"released"] = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)entry.modified];
 	info[@"dateSource"] = @"infoplist";
 	if (!info[@"version"]) return;
+	[info addEntriesFromDictionary:[BSCompat fieldsFromInfoPlist:plist]];
+	NSData *exeName = BSExecutableEntryName(cd, entry, plist);
+	BSZipArchive *zip = exeName ? BSZipOpen(path.fileSystemRepresentation) : NULL;
+	if (zip) {
+		NSString *exeString = [[NSString alloc] initWithData:exeName encoding:NSUTF8StringEncoding];
+		const BSZipEntry *exe = exeString ? BSZipFind(zip, exeString.UTF8String) : NULL;
+		uint8_t *prefix = NULL;
+		int64_t n = exe ? BSZipRead(zip, exe, kBSExecutablePrefix * 4, &prefix) : -1;
+		if (n > 0) [info addEntriesFromDictionary:[BSCompat fieldsFromExecutablePrefix:prefix length:(size_t)n]];
+		free(prefix);
+		// Kod imzası: IPA zaten cihazda, dosyayı açarken imza okunur (iOS 15+ kurulabilirlik).
+		BSCSScanner *scanner = exe ? BSCSScannerCreate() : NULL;
+		if (scanner) {
+			BSZipStream(zip, exe, BSScannerSink, scanner);
+			NSDictionary *signature = BSSignatureFields(scanner);
+			BSCSScannerFree(scanner);
+			if (signature) {
+				[info addEntriesFromDictionary:signature];
+				[self log:@"imza: sürüm %lld (indirilen IPA) · CodeDirectory v=%x · DER %@ · %@", versionId, [signature[@"sigCDVersion"] unsignedIntValue],
+				          [signature[@"sigDER"] boolValue] ? @"var" : @"yok", [signature[@"sigModern"] boolValue] ? @"iOS 15+ kurabilir" : @"ESKİ İMZA"];
+			}
+		}
+		BSZipClose(zip);
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		NSMutableDictionary *merged = [[self cachedInfoForAppId:appId versionId:versionId] mutableCopy] ?: [NSMutableDictionary dictionary];
 		[merged addEntriesFromDictionary:info];
@@ -851,6 +1346,209 @@ static BOOL BSIsTemporaryProblem(NSString *problem)
 		[BSInfoProblems removeObjectForKey:key];
 		[self log:@"sürüm %lld: bilgi indirilen IPA'dan öğrenildi (%@)", versionId, info[@"version"]];
 	});
+}
+
+
+#pragma mark - Kod imzası (iOS 15+ kurulabilirlik)
+
+// Hızlı yollar: dosyanın tamamını indirmeden imzayı okur. Olmazsa nil (çağıran tüm dosyayı akışla okur).
+//  - Sıkıştırılmamış (stored) dosya: imzanın yeri başlıktan hesaplanır, sadece o kısım istenir.
+//  - Sıkıştırılmış (deflate) dosya: iOS'un kullanacağı dilim dosyanın sonundaysa sadece son kısım indirilir
+//    ve ortasından açılır (BSZipInflateTail). Belirsiz çıkarsa daha uzun bir son kısımla tekrar denenir.
++ (NSDictionary *)fastSignatureForURL:(NSString *)url exe:(BSRZEntry)exe total:(uint64_t)total versionId:(long long)versionId downloaded:(uint64_t *)downloaded maxBytes:(uint64_t)maxBytes
+{
+	*downloaded = 0;
+	NSInteger status = 0;
+	uint64_t headLast = MIN(exe.localOffset + 30 + 2048 + 65536, total) - 1;
+	NSData *head = BSRangeGET(url, [NSString stringWithFormat:@"%llu-%llu", exe.localOffset, headLast], NULL, &status);
+	int64_t hl = head ? BSRZLocalHeaderLength(head.bytes, head.length) : -1;
+	if (hl < 0 || (uint64_t)hl >= head.length) { [self log:@"imza: başlık okunamadı (HTTP %ld)", (long)status]; return nil; }
+	*downloaded += head.length;
+	uint64_t dataStart = exe.localOffset + (uint64_t)hl;
+	const uint8_t *raw = (const uint8_t *)head.bytes + hl;
+	size_t rawLength = head.length - (size_t)hl;
+
+	NSData *prefix = nil;
+	if (exe.method == 0) {
+		prefix = [NSData dataWithBytes:raw length:rawLength];
+	} else {
+		uint8_t *out = NULL;
+		int64_t n = BSZipInflatePrefix(raw, rawLength, 262144, &out);
+		if (n > 0) prefix = [NSData dataWithBytesNoCopy:out length:(NSUInteger)n freeWhenDone:YES];
+	}
+	BSCSSliceInfo slices[8];
+	int count = prefix ? BSCodeSignParseHead(prefix.bytes, prefix.length, slices, 8) : -1;
+	int preferred = count > 0 ? BSCodeSignPreferredSlice(slices, count) : -1;
+	if (preferred < 0) { [self log:@"imza: Mach-O başlığı anlaşılamadı"]; return nil; }
+	BSCSSliceInfo slice = slices[preferred];
+	BSCodeSignInfo info;
+
+	if (exe.method == 0) {
+		// Sıkıştırılmamış: dilim başlığı -> LC_CODE_SIGNATURE -> sadece imza.
+		NSData *sliceHeader = prefix;
+		if (slice.offset > 0) {
+			uint64_t from = dataStart + slice.offset;
+			sliceHeader = BSRangeGET(url, [NSString stringWithFormat:@"%llu-%llu", from, MIN(from + 262144, total) - 1], NULL, &status);
+			*downloaded += sliceHeader.length;
+		}
+		uint32_t dataoff = 0, datasize = 0;
+		if (!sliceHeader || BSCodeSignFindSignature(sliceHeader.bytes, sliceHeader.length, &dataoff, &datasize) != 0 || datasize > 16u * 1024 * 1024) return nil;
+		uint64_t from = dataStart + slice.offset + dataoff;
+		NSData *blob = BSRangeGET(url, [NSString stringWithFormat:@"%llu-%llu", from, from + datasize - 1], NULL, &status);
+		*downloaded += blob.length;
+		memset(&info, 0, sizeof(info));
+		if (!blob || BSCodeSignParseBlob(blob.bytes, blob.length, &info) != 0) return nil;
+		info.cputype = slice.cputype;
+		[self log:@"imza: sürüm %lld sıkıştırılmamış dosyadan doğrudan okundu", versionId];
+	} else {
+		// Sıkıştırılmış: kullanılacak dilim en sondaysa imza dosyanın sonundadır.
+		for (int i = 0; i < count; i++) if (slices[i].offset > slice.offset) { [self log:@"imza: arm64 dilimi sonda değil, hızlı yol yok"]; return nil; }
+		uint64_t estimate = 0;
+		uint32_t dataoff = 0, datasize = 0;
+		if (count == 1 && BSCodeSignFindSignature(prefix.bytes, prefix.length, &dataoff, &datasize) == 0) estimate = datasize;
+		else estimate = (slice.size ? slice.size : exe.size) / 4096 * 56 + 98304;   // SHA-1 + SHA-256 sayfa özetleri + pay
+		uint64_t tailLength = MIN((uint64_t)exe.compressedSize, estimate + 262144);
+		int result = -1;
+		for (int attempt = 0; attempt < 4 && result != 0; attempt++) {
+			if (*downloaded + tailLength > maxBytes) { [self log:@"imza: hızlı yol sınırı aşılacaktı (%llu bayt), bırakıldı", tailLength]; break; }
+			uint64_t from = dataStart + exe.compressedSize - tailLength;
+			NSData *tail = BSRangeGET(url, [NSString stringWithFormat:@"%llu-%llu", from, dataStart + exe.compressedSize - 1], NULL, &status);
+			if (tail.length != tailLength) { [self log:@"imza: son kısım indirilemedi (HTTP %ld)", (long)status]; return nil; }
+			*downloaded += tail.length;
+			uint64_t bit = 0;
+			uint8_t *a = NULL, *b = NULL;
+			int64_t la = BSZipInflateTail(tail.bytes, tail.length, MIN((size_t)tail.length, (size_t)262144), 0x00, 512u * 1024 * 1024, &bit, &a);
+			int64_t lb = la > 0 ? BSZipInflateFromBit(tail.bytes, tail.length, bit, 0xff, 512u * 1024 * 1024, &b) : -1;
+			result = (la > 0 && lb == la) ? BSCodeSignFromTail(a, b, (size_t)la, &info) : -1;
+			free(a); free(b);
+			[self log:@"imza: son %llu bayt denendi (sonuç %d)", tailLength, result];
+			if (result != 0) {
+				if (tailLength >= exe.compressedSize) break;
+				tailLength = MIN((uint64_t)exe.compressedSize, tailLength * 2);
+			}
+		}
+		if (result != 0) return nil;
+		info.cputype = slice.cputype;
+	}
+	return @{ @"sigChecked": @YES,
+	          @"sigModern": @(BSCodeSignIsModern(&info) == 1),
+	          @"sigCDVersion": @(info.cdVersion),
+	          @"sigEntitlements": @(info.hasEntitlements != 0),
+	          @"sigDER": @(info.hasDEREntitlements != 0) };
+}
+
++ (void)checkSignatureForAppId:(long long)appId versionId:(long long)versionId
+                      progress:(void (^)(long long done, long long total))progress
+                    completion:(void (^)(NSDictionary *fields, NSString *problem))completion
+{
+	if (BSCurrentSignatureFetch) { completion(nil, BSL(@"Another signature check is in progress.")); return; }
+	BSSignatureFetch *fetch = [BSSignatureFetch new];
+	BSCurrentSignatureFetch = fetch;
+	[self log:@"imza: sürüm %lld kontrol ediliyor", versionId];
+	void (^fail)(NSString *) = ^(NSString *problem) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (BSCurrentSignatureFetch == fetch) BSCurrentSignatureFetch = nil;
+			[self log:@"imza: sürüm %lld kontrol edilemedi: %@", versionId, problem ?: @"iptal"];
+			completion(nil, fetch.cancelled ? nil : problem);
+		});
+	};
+	[self fetchItemForAppId:appId versionId:versionId completion:^(NSDictionary *item, NSString *problem) {
+		NSString *url = [item[@"URL"] isKindOfClass:[NSString class]] ? item[@"URL"] : nil;
+		if (!url) { fail(problem ?: BSL(@"Apple no longer serves this version (it may be a 32-bit version or removed from Apple's servers).")); return; }
+		if (fetch.cancelled) { fail(nil); return; }
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			NSString *packageProblem = nil;
+			NSDictionary *package = [self readRemotePackage:url versionId:versionId problem:&packageProblem];
+			if (!package) { fail(packageProblem); return; }
+			BSRZEntry plistEntry, exe;
+			[package[@"entry"] getValue:&plistEntry];
+			NSData *cd = package[@"cd"];
+			NSData *name = BSExecutableEntryName(cd, plistEntry, package[@"plist"]);
+			if (!name || BSRZFindEntryNamed(cd.bytes, cd.length, name.bytes, name.length, &exe) != 0 || (exe.method != 0 && exe.method != 8)) {
+				fail(BSL(@"This version's package couldn't be read.")); return;
+			}
+			if (fetch.cancelled) { fail(nil); return; }
+			uint64_t total = [package[@"total"] unsignedLongLongValue];
+
+			void (^deliver)(NSDictionary *, NSString *) = ^(NSDictionary *fields, NSString *how) {
+				[self log:@"imza: sürüm %lld · CodeDirectory v=%x · yetkiler %@ · DER %@ · %@ (%@)", versionId,
+				          [fields[@"sigCDVersion"] unsignedIntValue], [fields[@"sigEntitlements"] boolValue] ? @"var" : @"yok",
+				          [fields[@"sigDER"] boolValue] ? @"var" : @"yok", [fields[@"sigModern"] boolValue] ? @"iOS 15+ kurabilir" : @"ESKİ İMZA (iOS 15+ kuramaz)", how];
+				NSMutableDictionary *merged = [[self cachedInfoForAppId:appId versionId:versionId] mutableCopy] ?: [NSMutableDictionary dictionary];
+				[merged addEntriesFromDictionary:fields];
+				[self storeInfo:merged appId:appId versionId:versionId];
+				completion(fields, nil);
+			};
+
+			// Önce hızlı yol (birkaç yüz KB ile birkaç MB arası); olmazsa dosyanın tamamı akışla okunur.
+			uint64_t downloaded = 0;
+			NSDictionary *quick = [self fastSignatureForURL:url exe:exe total:total versionId:versionId downloaded:&downloaded maxBytes:UINT64_MAX];
+			if (fetch.cancelled) { fail(nil); return; }
+			if (quick) {
+				NSString *how = [NSString stringWithFormat:@"hızlı yol, %llu / %llu bayt indirildi", downloaded, exe.compressedSize];
+				dispatch_async(dispatch_get_main_queue(), ^{
+					if (BSCurrentSignatureFetch == fetch) BSCurrentSignatureFetch = nil;
+					deliver(quick, how);
+				});
+				return;
+			}
+			[self log:@"imza: sürüm %lld hızlı yol olmadı, dosyanın tamamı okunacak", versionId];
+			uint64_t end = MIN(exe.localOffset + 30 + 65535ull * 2 + exe.compressedSize, total) - 1;
+			fetch.scanner = BSCSScannerCreate();
+			fetch.inflater = exe.method == 8 ? BSZipInflaterCreate() : NULL;
+			if (!fetch.scanner || (exe.method == 8 && !fetch.inflater)) { fail(BSL(@"The code signature couldn't be read.")); return; }
+			fetch.remaining = exe.compressedSize;
+			fetch.compressedSize = exe.compressedSize;
+			fetch.progress = progress;
+			fetch.completion = ^(NSDictionary *fields, NSString *fetchProblem) {
+				if (!fields) {
+					[self log:@"imza: sürüm %lld kontrol edilemedi: %@", versionId, fetchProblem ?: @"iptal"];
+					completion(nil, fetchProblem);
+					return;
+				}
+				deliver(fields, @"dosyanın tamamı okundu");
+			};
+			[self log:@"imza: sürüm %lld çalıştırılabilir dosya %llu bayt (sıkıştırılmış) indirilecek", versionId, exe.compressedSize];
+			[fetch startURL:url from:exe.localOffset to:end];
+		});
+	}];
+}
+
++ (void)cancelSignatureCheck
+{
+	BSSignatureFetch *fetch = BSCurrentSignatureFetch;
+	if (!fetch) return;
+	fetch.cancelled = YES;
+	[fetch.session invalidateAndCancel];
+}
+
++ (BOOL)isCheckingSignature
+{
+	return BSCurrentSignatureFetch != nil;
+}
+
+
+#pragma mark - Otomatik imza kontrolü
+
+static NSString *const kBSAutoSignatureKey = @"BSAutoSignatureCheck";
+
++ (BOOL)autoSignatureCheck
+{
+	id value = [[NSUserDefaults standardUserDefaults] objectForKey:kBSAutoSignatureKey];
+	return value ? [value boolValue] : YES;   // varsayılan: açık
+}
+
++ (void)setAutoSignatureCheck:(BOOL)enabled
+{
+	[[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kBSAutoSignatureKey];
+}
+
++ (BOOL)isInfoComplete:(NSDictionary *)info
+{
+	if (![info[@"dateSource"] isEqual:@"infoplist"] || !info[@"released"] || !info[@"compatChecked"]) return NO;
+	// Otomatik imza kontrolü açıksa imzası hiç denenmemiş kayıtlar bir kez daha sorulur.
+	if ([self autoSignatureCheck] && ![info[@"sigChecked"] boolValue] && ![info[@"sigTried"] boolValue]) return NO;
+	return YES;
 }
 
 @end

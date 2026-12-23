@@ -34,6 +34,11 @@ typedef int (*bsz_inflateEnd_t)(z_streamp);
 static bsz_inflateInit2_t bsz_inflateInit2;
 static bsz_inflate_t bsz_inflate;
 static bsz_inflateEnd_t bsz_inflateEnd;
+// Ortadan açma için (yoksa o özellik kullanılmaz)
+typedef int (*bsz_inflatePrime_t)(z_streamp, int, int);
+typedef int (*bsz_inflateSetDictionary_t)(z_streamp, const Bytef *, uInt);
+static bsz_inflatePrime_t bsz_inflatePrime;
+static bsz_inflateSetDictionary_t bsz_inflateSetDictionary;
 
 static int bsz_load_zlib(void)
 {
@@ -45,6 +50,8 @@ static int bsz_load_zlib(void)
 	bsz_inflateInit2 = (bsz_inflateInit2_t)dlsym(h, "inflateInit2_");
 	bsz_inflateEnd = (bsz_inflateEnd_t)dlsym(h, "inflateEnd");
 	bsz_inflate = (bsz_inflate_t)dlsym(h, "inflate");
+	bsz_inflatePrime = (bsz_inflatePrime_t)dlsym(h, "inflatePrime");
+	bsz_inflateSetDictionary = (bsz_inflateSetDictionary_t)dlsym(h, "inflateSetDictionary");
 	return bsz_inflate && bsz_inflateInit2 && bsz_inflateEnd;
 }
 
@@ -270,5 +277,245 @@ int64_t BSZipInflateBuffer(const uint8_t *in, size_t inLen, uint64_t outSize, ui
 	if ((status != Z_STREAM_END && status != Z_OK && status != Z_BUF_ERROR) || produced != outSize) { free(buf); return -1; }
 	*out = buf;
 	return (int64_t)produced;
+}
+int64_t BSZipInflatePrefix(const uint8_t *in, size_t inLen, size_t maxOut, uint8_t **out)
+{
+	*out = NULL;
+	if (!in || inLen == 0 || maxOut == 0 || maxOut > 16u * 1024 * 1024 || !bsz_load_zlib()) return -1;
+	uint8_t *buf = malloc(maxOut);
+	if (!buf) return -1;
+	z_stream s;
+	memset(&s, 0, sizeof(s));
+	if (bsz_inflateInit2(&s, -MAX_WBITS, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) { free(buf); return -1; }
+	s.next_in = (Bytef *)in;
+	s.avail_in = (uInt)inLen;
+	s.next_out = buf;
+	s.avail_out = (uInt)maxOut;
+	int status = bsz_inflate(&s, Z_SYNC_FLUSH);
+	size_t produced = maxOut - s.avail_out;
+	bsz_inflateEnd(&s);
+	// Girdi yarım kesildiği için Z_BUF_ERROR da normal: üretilen kısım geçerli.
+	if ((status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR) || produced == 0) { free(buf); return -1; }
+	*out = buf;
+	return (int64_t)produced;
+}
+#pragma mark Akış hâlinde açma
+
+struct BSZipInflater {
+	z_stream stream;
+	int done;      // 1: deflate akışı bitti, -1: hata
+};
+
+BSZipInflater *BSZipInflaterCreate(void)
+{
+	if (!bsz_load_zlib()) return NULL;
+	BSZipInflater *inf = calloc(1, sizeof(BSZipInflater));
+	if (!inf) return NULL;
+	if (bsz_inflateInit2(&inf->stream, -MAX_WBITS, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) { free(inf); return NULL; }
+	return inf;
+}
+
+int BSZipInflaterFeed(BSZipInflater *inf, const uint8_t *in, size_t inLen, BSZipSink sink, void *context)
+{
+	if (!inf) return -1;
+	if (inf->done) return inf->done;
+	uint8_t out[65536];
+	inf->stream.next_in = (Bytef *)in;
+	inf->stream.avail_in = (uInt)inLen;
+	do {
+		inf->stream.next_out = out;
+		inf->stream.avail_out = sizeof(out);
+		int status = bsz_inflate(&inf->stream, Z_NO_FLUSH);
+		size_t produced = sizeof(out) - inf->stream.avail_out;
+		if (produced && sink && sink(context, out, produced)) { inf->done = 2; return 2; }
+		if (status == Z_STREAM_END) { inf->done = 1; return 1; }
+		if (status == Z_BUF_ERROR && inf->stream.avail_in == 0) break;   // daha fazla girdi gerekiyor
+		if (status != Z_OK && status != Z_BUF_ERROR) { inf->done = -1; return -1; }
+	} while (inf->stream.avail_in > 0 || inf->stream.avail_out == 0);
+	return 0;
+}
+
+void BSZipInflaterFree(BSZipInflater *inf)
+{
+	if (!inf) return;
+	bsz_inflateEnd(&inf->stream);
+	free(inf);
+}
+
+int BSZipStream(BSZipArchive *zip, const BSZipEntry *entry, BSZipSink sink, void *context)
+{
+	if (!zip || !entry || !sink) return -1;
+	int64_t dataOffset = bsz_data_offset(zip, entry);
+	if (dataOffset < 0) return -1;
+	uint8_t buf[65536];
+	uint64_t remaining = entry->compressedSize, pos = (uint64_t)dataOffset;
+	BSZipInflater *inf = NULL;
+	if (entry->method == 8) { inf = BSZipInflaterCreate(); if (!inf) return -1; }
+	else if (entry->method != 0) return -1;
+	int result = 0;
+	while (remaining > 0) {
+		size_t chunk = remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+		if (BSZipReadRaw(zip, pos, buf, chunk) != chunk) { result = -1; break; }
+		pos += chunk;
+		remaining -= chunk;
+		if (inf) {
+			int r = BSZipInflaterFeed(inf, buf, chunk, sink, context);
+			if (r == 2) { result = 1; break; }
+			if (r == 1) break;
+			if (r < 0) { result = -1; break; }
+		} else if (sink(context, buf, chunk)) { result = 1; break; }
+	}
+	BSZipInflaterFree(inf);
+	return result;
+}
+// mark Ortadan açma (deflate akışının sonunu, başını açmadan)
+//
+// Deflate verisi baştan açılmak üzere tasarlanmıştır, ama bloklardan oluşur. Sondaki bir parçanın içinde
+// bir blok başı bulunursa oradan sona kadar açılabilir. İki sorun var:
+//  1. Blok başları bayta hizalı değil ve işaretleri yok: her bit konumu denenir; önce ucuz bir başlık
+//     kontrolü (Huffman tabloları tutarlı mı), geçerse zlib ile akışın sonuna kadar açılır. Yanlış
+//     konumlar ya hemen hata verir ya da akışın sonuna tam olarak varamaz.
+//  2. Geri başvurular (32 KB'a kadar geriye kopya) başlangıçtan önceki, bilinmeyen veriye uzanabilir:
+//     o kısım sözlükle (fill baytı) doldurulur. Çağıran, iki farklı fill ile açıp karşılaştırarak
+//     hangi baytların bilinmeyene bağlı olduğunu anlar.
+
+typedef struct { const uint8_t *data; size_t len; uint64_t bit; int fail; } bsz_bits;
+
+static unsigned bsz_getbits(bsz_bits *b, int n)
+{
+	unsigned v = 0;
+	for (int i = 0; i < n; i++) {
+		uint64_t byte = b->bit >> 3;
+		if (byte >= b->len) { b->fail = 1; return 0; }
+		v |= (unsigned)((b->data[byte] >> (b->bit & 7)) & 1) << i;
+		b->bit++;
+	}
+	return v;
+}
+
+typedef struct { short count[16]; short symbol[320]; } bsz_huff;
+
+// puff.c'deki gibi: <0 fazla, >0 eksik, 0 tam
+static int bsz_construct(bsz_huff *h, const short *length, int n)
+{
+	memset(h->count, 0, sizeof(h->count));
+	for (int s = 0; s < n; s++) h->count[length[s]]++;
+	if (h->count[0] == n) return 0;
+	int left = 1;
+	for (int len = 1; len < 16; len++) { left <<= 1; left -= h->count[len]; if (left < 0) return left; }
+	short offs[16]; offs[1] = 0;
+	for (int len = 1; len < 15; len++) offs[len + 1] = offs[len] + h->count[len];
+	for (int s = 0; s < n; s++) if (length[s]) h->symbol[offs[length[s]]++] = (short)s;
+	return left;
+}
+
+static int bsz_decode(bsz_bits *b, const bsz_huff *h)
+{
+	int code = 0, first = 0, index = 0;
+	for (int len = 1; len < 16; len++) {
+		code |= (int)bsz_getbits(b, 1);
+		if (b->fail) return -1;
+		int count = h->count[len];
+		if (code - count < first) return h->symbol[index + (code - first)];
+		index += count; first += count; first <<= 1; code <<= 1;
+	}
+	return -1;
+}
+
+// Bu bit konumunda geçerli görünen bir (son olmayan) blok başı var mı?
+static int bsz_plausible_block(const uint8_t *in, size_t len, uint64_t bit)
+{
+	bsz_bits b = { in, len, bit, 0 };
+	unsigned last = bsz_getbits(&b, 1), type = bsz_getbits(&b, 2);
+	if (b.fail || last) return 0;
+	if (type == 0) {
+		b.bit = (b.bit + 7) & ~(uint64_t)7;
+		unsigned l = bsz_getbits(&b, 16), nl = bsz_getbits(&b, 16);
+		return !b.fail && (l ^ 0xffffu) == nl;
+	}
+	if (type != 2) return 0;   // sabit Huffman blokları çok az kısıt taşır, atlanır
+	int nlen = (int)bsz_getbits(&b, 5) + 257, ndist = (int)bsz_getbits(&b, 5) + 1, ncode = (int)bsz_getbits(&b, 4) + 4;
+	if (b.fail || nlen > 286 || ndist > 30) return 0;
+	static const short order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+	short lengths[320];
+	memset(lengths, 0, sizeof(lengths));
+	for (int i = 0; i < ncode; i++) lengths[order[i]] = (short)bsz_getbits(&b, 3);
+	if (b.fail) return 0;
+	bsz_huff lencode, distcode;
+	if (bsz_construct(&lencode, lengths, 19) != 0) return 0;
+	int index = 0;
+	while (index < nlen + ndist) {
+		int symbol = bsz_decode(&b, &lencode);
+		if (symbol < 0) return 0;
+		if (symbol < 16) { lengths[index++] = (short)symbol; continue; }
+		short value = 0; int repeat;
+		if (symbol == 16) { if (index == 0) return 0; value = lengths[index - 1]; repeat = 3 + (int)bsz_getbits(&b, 2); }
+		else if (symbol == 17) repeat = 3 + (int)bsz_getbits(&b, 3);
+		else repeat = 11 + (int)bsz_getbits(&b, 7);
+		if (b.fail || index + repeat > nlen + ndist) return 0;
+		while (repeat--) lengths[index++] = value;
+	}
+	if (lengths[256] == 0) return 0;
+	int err = bsz_construct(&lencode, lengths, nlen);
+	if (err < 0 || (err > 0 && nlen - lencode.count[0] != 1)) return 0;
+	err = bsz_construct(&distcode, lengths + nlen, ndist);
+	if (err < 0 || (err > 0 && ndist - distcode.count[0] != 1)) return 0;
+	return 1;
+}
+
+int64_t BSZipInflateFromBit(const uint8_t *in, size_t inLen, uint64_t bit, uint8_t fill, size_t maxOut, uint8_t **out)
+{
+	*out = NULL;
+	if (!in || (bit >> 3) >= inLen || !bsz_load_zlib() || !bsz_inflatePrime || !bsz_inflateSetDictionary) return -1;
+	z_stream s;
+	memset(&s, 0, sizeof(s));
+	if (bsz_inflateInit2(&s, -MAX_WBITS, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) return -1;
+	uint8_t dictionary[32768];
+	memset(dictionary, fill, sizeof(dictionary));
+	int ok = bsz_inflateSetDictionary(&s, dictionary, sizeof(dictionary)) == Z_OK;
+	size_t byte = (size_t)(bit >> 3);
+	int shift = (int)(bit & 7);
+	if (ok && shift) ok = bsz_inflatePrime(&s, 8 - shift, in[byte] >> shift) == Z_OK;
+	if (!ok) { bsz_inflateEnd(&s); return -1; }
+	s.next_in = (Bytef *)(in + byte + (shift ? 1 : 0));
+	s.avail_in = (uInt)(inLen - byte - (shift ? 1 : 0));
+	size_t capacity = 1 << 20, produced = 0;
+	uint8_t *buf = malloc(capacity);
+	int status = Z_OK;
+	while (buf) {
+		if (produced == capacity) {
+			if (capacity >= maxOut) { status = Z_BUF_ERROR; break; }
+			size_t bigger = capacity * 2 > maxOut ? maxOut : capacity * 2;
+			uint8_t *grown = realloc(buf, bigger);
+			if (!grown) { free(buf); buf = NULL; break; }
+			buf = grown; capacity = bigger;
+		}
+		s.next_out = buf + produced;
+		s.avail_out = (uInt)(capacity - produced);
+		status = bsz_inflate(&s, Z_NO_FLUSH);
+		produced = capacity - s.avail_out;
+		if (status == Z_STREAM_END) break;
+		if (status != Z_OK) break;
+		if (s.avail_in == 0 && s.avail_out > 0) { status = Z_BUF_ERROR; break; }   // girdi bitti, akış bitmedi
+	}
+	unsigned leftover = s.avail_in;
+	bsz_inflateEnd(&s);
+	// Doğru konum: akış tam girdinin sonunda biter (sonrasında bayt kalmaz).
+	if (!buf || status != Z_STREAM_END || leftover != 0 || produced == 0) { free(buf); return -1; }
+	*out = buf;
+	return (int64_t)produced;
+}
+
+int64_t BSZipInflateTail(const uint8_t *in, size_t inLen, size_t searchBytes, uint8_t fill, size_t maxOut, uint64_t *startBit, uint8_t **out)
+{
+	*out = NULL;
+	if (!in || inLen < 16 || !bsz_load_zlib() || !bsz_inflatePrime || !bsz_inflateSetDictionary) return -1;
+	if (searchBytes > inLen - 8) searchBytes = inLen - 8;
+	for (uint64_t bit = 0; bit < (uint64_t)searchBytes * 8; bit++) {
+		if (!bsz_plausible_block(in, inLen, bit)) continue;
+		int64_t n = BSZipInflateFromBit(in, inLen, bit, fill, maxOut, out);
+		if (n > 0) { if (startBit) *startBit = bit; return n; }
+	}
+	return -1;
 }
 // --- C ÇEKİRDEK BİTİŞ ---

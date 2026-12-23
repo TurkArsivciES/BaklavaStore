@@ -2,9 +2,11 @@
 #import "BSLibraryViewController.h"
 #import "BSIPALibrary.h"
 #import "BSStore.h"
+#import "BSInstallWatcher.h"
 #import "BSFavorites.h"
 #import "BSLocalization.h"
 #import "UIViewController+BSAlerts.h"
+#import "BSInstaller.h"
 
 // Tablodaki bir satır: bilgi satırı (title + value) ya da işlem satırı (action)
 @interface BSDetailRow : NSObject
@@ -136,6 +138,9 @@
 
 	// İşlemler
 	BSDetailSection *actions = [self sectionWithTitle:nil];
+	if (i.readable && i.bundleId.length) {
+		[self add:actions action:BSL(@"Install this IPA (installd)") icon:@"arrow.down.app" destructive:NO handler:^(UIView *v) { [weakSelf confirmInstall]; }];
+	}
 	if (i.itemId > 0) {
 		[self add:actions action:BSL(@"Download this version from the App Store") icon:@"icloud.and.arrow.down" destructive:NO handler:^(UIView *v) { [weakSelf redownload]; }];
 	}
@@ -190,7 +195,7 @@
 	BSDetailSection *file = [self sectionWithTitle:BSL(@"File")];
 	[self add:file title:BSL(@"File name") value:i.fileName];
 	[self add:file title:BSL(@"Size") value:[NSByteCountFormatter stringFromByteCount:(long long)i.fileSize countStyle:NSByteCountFormatterCountStyleFile]];
-	if (i.fileDate) [self add:file title:BSL(@"Date") value:[NSDateFormatter localizedStringFromDate:i.fileDate dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]];
+	if (i.fileDate) [self add:file title:BSL(@"Date") value:BSLocalDateText(i.fileDate, YES)];
 	if (i.hasStoreMetadata) [self add:file title:BSL(@"Personal info") value:i.hasPersonalInfo ? BSL(@"Included") : BSL(@"Removed")];
 	file.footer = BSL(@"Long-press a row to copy it.");
 	[sections addObject:file];
@@ -321,7 +326,28 @@
 		[BSStore downloadAppId:i.itemId versionId:i.versionId completion:^(NSString *errorMessage) {
 			[self bs_hideProgressThen:^{
 				if (errorMessage) [self bs_showAlert:BSL(@"Download failed") message:errorMessage];
-				else [self bs_showAlert:BSL(@"Request sent") message:BSL(@"The App Store accepted the request. The download will start in the background; you can follow it on the home screen.\n\nIf the app is already installed, you may need to delete it first. If nothing appears, the details are in Documents/BaklavaStore/itunes-log.txt.")];
+				else [BSInstallWatcher watchAppId:i.itemId bundleId:i.bundleId name:i.name artworkURL:nil label:i.version];
+			}];
+		}];
+	}]];
+	[self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmInstall
+{
+	BSIPAInfo *i = self.info;
+	NSString *label = i.version ? [NSString stringWithFormat:@"%@ %@", i.name ?: i.bundleId, i.version] : (i.name ?: i.bundleId);
+	NSMutableString *msg = [BSLF(@"%@ will be installed directly with installd, without the App Store.", label) mutableCopy];
+	if (!i.hasStoreMetadata) [msg appendFormat:@"\n\n%@", BSL(@"Warning: this IPA has no App Store license data (it wasn't downloaded with BaklavaStore). If it is encrypted, the app may not open.")];
+	[msg appendFormat:@"\n\n%@", BSL(@"If a newer version is installed, installd may refuse; delete the app first (back up its data before).")];
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Install this IPA?") message:msg preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Install") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		[self bs_showProgress:BSL(@"Installing with installd…")];
+		[BSInstaller installIPAAtPath:i.path bundleId:i.bundleId status:nil completion:^(NSString *errorMessage) {
+			[self bs_hideProgressThen:^{
+				if (errorMessage) [self bs_showAlert:BSL(@"Installation failed") message:errorMessage];
+				else [self bs_showAlert:BSL(@"Installation complete") message:BSLF(@"%@ was installed. You can open it from the home screen.", label)];
 			}];
 		}];
 	}]];

@@ -42,6 +42,13 @@
 + (id)defaultWorkspace;
 - (void)enumerateApplicationsOfType:(NSUInteger)type block:(void (^)(LSApplicationProxy *proxy))block;
 - (NSArray *)allInstalledApplications;
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
+- (BOOL)uninstallApplication:(NSString *)bundleID withOptions:(NSDictionary *)options;
+// installd ile kurulum (com.apple.private.mobileinstall.allowedSPI gerekir)
+- (BOOL)installApplication:(NSURL *)path withOptions:(NSDictionary *)options error:(NSError **)error;
+- (BOOL)installApplication:(NSURL *)path withOptions:(NSDictionary *)options error:(NSError **)error usingBlock:(void (^)(NSDictionary *progress))block;
+// App Store kurulumunun ilerlemesi (ana ekrandaki simgenin üstündeki halka ile aynı kaynak)
+- (NSProgress *)installProgressForBundleID:(NSString *)bundleID makeSynchronous:(BOOL)synchronous;
 @end
 
 #endif /* BSPRIVATE_H */

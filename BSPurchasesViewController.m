@@ -11,10 +11,18 @@
 @property (nonatomic, copy) NSArray<NSDictionary *> *visibleApps; // süzülmüş
 @property (nonatomic, copy) NSString *errorMessage;
 @property (nonatomic, assign) BOOL loading;
-@property (nonatomic, assign) BOOL onlyNotInstalled;
+@property (nonatomic, assign) NSInteger filter;          // BSPurchaseFilter
+@property (nonatomic, assign) BOOL storeChecked;         // App Store kontrolü en az bir uygulama için cevap verdi mi
 @property (nonatomic, strong) UISearchController *searchController;
 @property (nonatomic, strong) NSDateFormatter *dateFormatter;
 @end
+
+typedef NS_ENUM(NSInteger, BSPurchaseFilter) {
+	BSPurchaseFilterAll = 0,
+	BSPurchaseFilterNotInstalled,
+	BSPurchaseFilterRemoved,      // bu ülkenin App Store'unda artık yok
+	BSPurchaseFilterOnStore,      // App Store'da hâlâ var
+};
 
 @implementation BSPurchasesViewController
 
@@ -66,6 +74,7 @@
 		self.loading = NO;
 		self.errorMessage = errorMessage;
 		self.apps = [self withInstalledState:apps ?: @[]];
+		self.storeChecked = NO;
 		[self applyFilter];
 		[self.refreshControl endRefreshing];
 		[self fetchStoreInfo];
@@ -96,13 +105,25 @@
 {
 	NSArray *ids = [self.apps valueForKey:@"appId"];
 	if (ids.count == 0) return;
-	[BSStore lookupAppsForAppIds:ids completion:^(NSDictionary<NSNumber *, NSDictionary *> *found) {
-		if (found.count == 0) return;
+	[BSStore lookupAppsForAppIds:ids country:nil checkedCompletion:^(NSDictionary<NSNumber *, NSDictionary *> *found, NSSet<NSNumber *> *checked) {
+		if (checked.count == 0) {
+			// Hiç cevap gelmedi (bağlantı yok): hangi uygulamanın kaldırıldığı bilinmiyor.
+			[self applyFilter];
+			return;
+		}
+		self.storeChecked = YES;
 		NSMutableArray *merged = [NSMutableArray arrayWithCapacity:self.apps.count];
 		for (NSDictionary *app in self.apps) {
 			NSDictionary *info = found[app[@"appId"]];
-			if (!info) { [merged addObject:app]; continue; }
+			if (!info) {
+				// Cevap gelen parçadaydı ama sonuçta yok: bu ülkenin App Store'unda artık yok.
+				NSMutableDictionary *copy = [app mutableCopy];
+				if ([checked containsObject:app[@"appId"]]) copy[@"removed"] = @YES;
+				[merged addObject:copy];
+				continue;
+			}
 			NSMutableDictionary *copy = [app mutableCopy];
+			[copy removeObjectForKey:@"removed"];
 			for (NSString *key in @[@"artworkURL", @"paid", @"price", @"version"]) if (info[key]) copy[key] = info[key];
 			if (!copy[@"seller"] && info[@"seller"]) copy[@"seller"] = info[@"seller"];
 			copy[@"onStore"] = @YES;
@@ -115,20 +136,46 @@
 
 #pragma mark - Süzme
 
+- (NSUInteger)countForFilter:(BSPurchaseFilter)filter
+{
+	NSUInteger count = 0;
+	for (NSDictionary *app in self.apps) if ([self app:app passesFilter:filter]) count++;
+	return count;
+}
+
+- (BOOL)app:(NSDictionary *)app passesFilter:(BSPurchaseFilter)filter
+{
+	switch (filter) {
+		case BSPurchaseFilterNotInstalled: return ![app[@"installed"] boolValue];
+		case BSPurchaseFilterRemoved:      return [app[@"removed"] boolValue];
+		case BSPurchaseFilterOnStore:      return [app[@"onStore"] boolValue];
+		default:                           return YES;
+	}
+}
+
 - (void)updateFilterButton
 {
 	__weak typeof(self) weakSelf = self;
-	UIAction *all = [UIAction actionWithTitle:BSL(@"All purchased apps") image:nil identifier:nil handler:^(UIAction *a) {
-		weakSelf.onlyNotInstalled = NO; [weakSelf updateFilterButton]; [weakSelf applyFilter];
-	}];
-	UIAction *missing = [UIAction actionWithTitle:BSL(@"Only apps not installed") image:nil identifier:nil handler:^(UIAction *a) {
-		weakSelf.onlyNotInstalled = YES; [weakSelf updateFilterButton]; [weakSelf applyFilter];
-	}];
-	all.state = self.onlyNotInstalled ? UIMenuElementStateOff : UIMenuElementStateOn;
-	missing.state = self.onlyNotInstalled ? UIMenuElementStateOn : UIMenuElementStateOff;
-	NSString *icon = self.onlyNotInstalled ? @"line.3.horizontal.decrease.circle.fill" : @"line.3.horizontal.decrease.circle";
+	NSArray *titles = @[BSL(@"All purchased apps"), BSL(@"Only apps not installed"), BSL(@"Removed from the App Store"), BSL(@"Still on the App Store")];
+	NSArray *icons = @[@"square.grid.2x2", @"icloud.and.arrow.down", @"xmark.bin", @"bag"];
+	NSMutableArray *actions = [NSMutableArray array];
+	for (NSInteger f = 0; f < (NSInteger)titles.count; f++) {
+		NSString *title = titles[f];
+		// App Store kontrolü bitince kaldırılan/duran uygulama sayısı başlıkta görünür.
+		if (f >= BSPurchaseFilterRemoved && self.storeChecked) title = [NSString stringWithFormat:@"%@ (%lu)", title, (unsigned long)[self countForFilter:f]];
+		UIAction *action = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:icons[f]] identifier:nil handler:^(UIAction *a) {
+			weakSelf.filter = f; [weakSelf updateFilterButton]; [weakSelf applyFilter];
+		}];
+		action.state = self.filter == f ? UIMenuElementStateOn : UIMenuElementStateOff;
+		// Kontrol bitmeden App Store'a göre süzülemez.
+		if (f >= BSPurchaseFilterRemoved && !self.storeChecked) action.attributes = UIMenuElementAttributesDisabled;
+		[actions addObject:action];
+	}
+	NSString *icon = self.filter != BSPurchaseFilterAll ? @"line.3.horizontal.decrease.circle.fill" : @"line.3.horizontal.decrease.circle";
+	UIMenu *install = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:[actions subarrayWithRange:NSMakeRange(0, 2)]];
+	UIMenu *store = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:[actions subarrayWithRange:NSMakeRange(2, 2)]];
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:icon]
-	                                                                           menu:[UIMenu menuWithTitle:@"" children:@[all, missing]]];
+	                                                                           menu:[UIMenu menuWithTitle:@"" children:@[install, store]]];
 }
 
 - (void)applyFilter
@@ -136,7 +183,7 @@
 	NSString *query = [self.searchController.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 	NSMutableArray *list = [NSMutableArray array];
 	for (NSDictionary *app in self.apps) {
-		if (self.onlyNotInstalled && [app[@"installed"] boolValue]) continue;
+		if (![self app:app passesFilter:self.filter]) continue;
 		if (query.length) {
 			NSString *haystack = [NSString stringWithFormat:@"%@ %@ %@", app[@"name"] ?: @"", app[@"bundleId"] ?: @"", app[@"seller"] ?: @""];
 			if ([haystack rangeOfString:query options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location == NSNotFound) continue;
@@ -144,6 +191,7 @@
 		[list addObject:app];
 	}
 	self.visibleApps = list;
+	[self updateFilterButton];
 	[self.tableView reloadData];
 }
 
@@ -174,7 +222,10 @@
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (self.loading) return nil;
-	return BSL(@"This list comes from the App Store's own records on this device. If an app is missing, open the App Store, go to your account > Purchased once, then pull down here to refresh.");
+	NSString *text = BSL(@"This list comes from the App Store's own records on this device. If an app is missing, open the App Store, go to your account > Purchased once, then pull down here to refresh.");
+	if (self.filter == BSPurchaseFilterRemoved)
+		text = [BSL(@"\"Removed\" means the app isn't on the App Store of the selected country anymore (it was removed or isn't sold there). Older versions may still download if this Apple ID owns them.") stringByAppendingFormat:@"\n\n%@", text];
+	return text;
 }
 
 - (UIImage *)iconForApp:(NSDictionary *)app indexPath:(NSIndexPath *)indexPath
@@ -225,8 +276,9 @@
 	content.text = app[@"name"];
 	NSMutableArray *details = [NSMutableArray array];
 	if ([app[@"installed"] boolValue]) [details addObject:BSL(@"Installed")];
+	if ([app[@"removed"] boolValue]) [details addObject:BSL(@"Not on the App Store")];
 	if ([app[@"hidden"] boolValue]) [details addObject:BSL(@"Hidden")];
-	if (app[@"purchased"]) [details addObject:[self.dateFormatter stringFromDate:app[@"purchased"]]];
+	if (app[@"purchased"]) [details addObject:BSLocalDateText(app[@"purchased"], NO)];
 	if (app[@"seller"]) [details addObject:app[@"seller"]];
 	content.secondaryText = [details componentsJoinedByString:@" · "];
 	content.secondaryTextProperties.numberOfLines = 1;

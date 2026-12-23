@@ -16,7 +16,8 @@ static uint32_t bsm_arch_flag(uint32_t cputype, uint32_t subtype)
 	if (cputype == 12) {                        // ARM (32 bit)
 		if (subtype == 11) return BSArchARMv7s;
 		if (subtype == 9) return BSArchARMv7;
-		return BSArchOther;
+		if (subtype == 6) return BSArchARMv6;
+		return BSArchARMv7;                     // armv7f/armv7k vb.: yine 32-bit ARM
 	}
 	if (cputype == 0x0100000Cu) {               // ARM64
 		return subtype == 2 ? BSArchARM64e : BSArchARM64;

@@ -85,7 +85,8 @@ static int rz_is_loose_info_plist(const uint8_t *name, size_t len)
 	return slashes <= 1;
 }
 
-static int rz_find(const uint8_t *cd, size_t cdLen, BSRZEntry *out, int loose)
+// mode 0: ana Info.plist (kesin), 1: ana Info.plist (gevşek), 2: adı target olan kayıt
+static int rz_find(const uint8_t *cd, size_t cdLen, BSRZEntry *out, int mode, const char *target, size_t targetLen)
 {
 	size_t p = 0;
 	while (p + 46 <= cdLen && rz_le32(cd + p) == 0x02014b50u) {
@@ -98,7 +99,9 @@ static int rz_find(const uint8_t *cd, size_t cdLen, BSRZEntry *out, int loose)
 		size_t next = p + 46 + (size_t)nameLen + extraLen + commentLen;
 		if (next > cdLen) return -1;
 		const uint8_t *name = h + 46;
-		if (loose ? rz_is_loose_info_plist(name, nameLen) : rz_is_main_info_plist(name, nameLen)) {
+		int match = mode == 2 ? (nameLen == targetLen && memcmp(name, target, targetLen) == 0)
+		          : mode == 1 ? rz_is_loose_info_plist(name, nameLen) : rz_is_main_info_plist(name, nameLen);
+		if (match) {
 			int64_t modified = rz_dos_to_unix(dosTime, dosDate);
 			const uint8_t *e = name + nameLen, *end = e + extraLen;
 			while (e + 4 <= end) {
@@ -120,6 +123,8 @@ static int rz_find(const uint8_t *cd, size_t cdLen, BSRZEntry *out, int loose)
 			out->size = size;
 			out->method = method;
 			out->modified = modified;
+			out->nameOffset = (uint32_t)(p + 46);
+			out->nameLength = nameLen;
 			return 0;
 		}
 		p = next;
@@ -129,8 +134,14 @@ static int rz_find(const uint8_t *cd, size_t cdLen, BSRZEntry *out, int loose)
 
 int BSRZFindMainInfoPlist(const uint8_t *cd, size_t cdLen, BSRZEntry *out)
 {
-	if (rz_find(cd, cdLen, out, 0) == 0) return 0;
-	return rz_find(cd, cdLen, out, 1);
+	if (rz_find(cd, cdLen, out, 0, NULL, 0) == 0) return 0;
+	return rz_find(cd, cdLen, out, 1, NULL, 0);
+}
+
+int BSRZFindEntryNamed(const uint8_t *cd, size_t cdLen, const char *name, size_t nameLen, BSRZEntry *out)
+{
+	if (!name || nameLen == 0) return -1;
+	return rz_find(cd, cdLen, out, 2, name, nameLen);
 }
 
 int64_t BSRZLocalHeaderLength(const uint8_t *header, size_t len)

@@ -1,15 +1,12 @@
 #import "SceneDelegate.h"
-#import "BSRootViewController.h"
+#import "BSTabBarController.h"
 #import "BSLocalization.h"
 
 @implementation SceneDelegate
 
 - (UIViewController *)makeRoot
 {
-	BSRootViewController *root = [[BSRootViewController alloc] init];
-	UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:root];
-	nav.navigationBar.prefersLargeTitles = YES;
-	return nav;
+	return [[BSTabBarController alloc] init];
 }
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {

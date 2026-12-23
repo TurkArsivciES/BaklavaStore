@@ -83,7 +83,7 @@
 	content.text = b.name;
 	NSMutableArray *parts = [NSMutableArray array];
 	if (b.version) [parts addObject:[NSString stringWithFormat:@"v%@", b.version]];
-	if (b.date) [parts addObject:[self.dateFormatter stringFromDate:b.date]];
+	if (b.date) [parts addObject:BSLocalDateText(b.date, YES)];
 	[parts addObject:[NSByteCountFormatter stringFromByteCount:(long long)b.size countStyle:NSByteCountFormatterCountStyleFile]];
 	content.secondaryText = [parts componentsJoinedByString:@" · "];
 	content.secondaryTextProperties.color = [UIColor secondaryLabelColor];

@@ -3,6 +3,7 @@
 #import "BSPrivate.h"
 #import "BSIPALibrary.h"
 #import "BSiTunesVersions.h"
+#import "BSIconLoader.h"
 #import <dlfcn.h>
 #import <UIKit/UIKit.h>
 
@@ -32,6 +33,19 @@ static NSDictionary *BSAppFromResult(NSDictionary *r)
 	double price = [r[@"price"] respondsToSelector:@selector(doubleValue)] ? [r[@"price"] doubleValue] : 0;
 	app[@"paid"] = @(price > 0);
 	if (price > 0 && [r[@"formattedPrice"] isKindOfClass:[NSString class]]) app[@"price"] = r[@"formattedPrice"];
+	// Uygulama sayfası için (hepsi Apple'ın arama servisinden)
+	if ([r[@"averageUserRating"] respondsToSelector:@selector(doubleValue)]) app[@"rating"] = @([r[@"averageUserRating"] doubleValue]);
+	if ([r[@"userRatingCount"] respondsToSelector:@selector(longLongValue)]) app[@"ratingCount"] = @([r[@"userRatingCount"] longLongValue]);
+	if ([r[@"contentAdvisoryRating"] isKindOfClass:[NSString class]]) app[@"ageRating"] = r[@"contentAdvisoryRating"];
+	if ([r[@"primaryGenreName"] isKindOfClass:[NSString class]]) app[@"genre"] = r[@"primaryGenreName"];
+	if ([r[@"fileSizeBytes"] respondsToSelector:@selector(longLongValue)]) app[@"sizeBytes"] = @([r[@"fileSizeBytes"] longLongValue]);
+	if ([r[@"releaseNotes"] isKindOfClass:[NSString class]]) app[@"releaseNotes"] = r[@"releaseNotes"];
+	if ([r[@"currentVersionReleaseDate"] isKindOfClass:[NSString class]]) app[@"versionDate"] = r[@"currentVersionReleaseDate"];
+	if ([r[@"minimumOsVersion"] isKindOfClass:[NSString class]]) app[@"minOS"] = r[@"minimumOsVersion"];
+	if ([r[@"trackViewUrl"] isKindOfClass:[NSString class]]) app[@"storeURL"] = r[@"trackViewUrl"];
+	if ([r[@"artworkUrl512"] isKindOfClass:[NSString class]]) app[@"artworkURL512"] = r[@"artworkUrl512"];
+	if (app[@"artworkURL"]) app[@"artworkURL512"] = BSArtworkURLWithSize(app[@"artworkURL512"] ?: app[@"artworkURL"], 512);
+	// Bilgiler (iTunes arama servisinin cevabı aynen): yenilikler notu ve tarihi Güncellemeler'de de gösterilir.
 	return app;
 }
 
@@ -78,11 +92,33 @@ static NSDictionary *BSAppFromResult(NSDictionary *r)
 	return task;
 }
 
+static NSString *const kBSStoreCountryKey = @"BSStoreCountry";
+
 + (NSString *)storeCountry
 {
-	// country belirtilmezse ABD mağazası kullanılır; cihazın bölgesini kullanıyoruz.
+	// Kullanıcı bir ülke seçtiyse o; yoksa cihazın bölgesi (country belirtilmezse Apple ABD mağazasını kullanır).
+	NSString *chosen = [self preferredStoreCountry];
+	if (chosen) return chosen;
 	NSString *country = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
 	return country.length == 2 ? country.lowercaseString : @"us";
+}
+
++ (NSString *)preferredStoreCountry
+{
+	NSString *value = [[NSUserDefaults standardUserDefaults] stringForKey:kBSStoreCountryKey];
+	return value.length == 2 ? value.lowercaseString : nil;
+}
+
++ (void)setPreferredStoreCountry:(NSString *)country
+{
+	if (country.length == 2) [[NSUserDefaults standardUserDefaults] setObject:country.lowercaseString forKey:kBSStoreCountryKey];
+	else [[NSUserDefaults standardUserDefaults] removeObjectForKey:kBSStoreCountryKey];
+}
+
++ (NSArray<NSString *> *)selectableStoreCountries
+{
+	return @[@"tr", @"us", @"gb", @"de", @"fr", @"it", @"es", @"nl", @"se", @"pl", @"ru", @"ua", @"az", @"jp", @"cn", @"hk", @"tw",
+	         @"kr", @"in", @"id", @"th", @"vn", @"ph", @"au", @"ca", @"mx", @"br", @"ar", @"sa", @"ae", @"eg", @"za"];
 }
 
 + (NSURLSessionDataTask *)searchAppStore:(NSString *)term completion:(void (^)(NSArray<NSDictionary *> *, NSString *))completion
@@ -173,8 +209,22 @@ static NSDictionary *BSAppFromResult(NSDictionary *r)
 
 + (void)lookupAppsForAppIds:(NSArray<NSNumber *> *)appIds completion:(void (^)(NSDictionary<NSNumber *, NSDictionary *> *))completion
 {
+	[self lookupAppsForAppIds:appIds country:[self storeCountry] completion:completion];
+}
+
++ (void)lookupAppsForAppIds:(NSArray<NSNumber *> *)appIds country:(NSString *)country completion:(void (^)(NSDictionary<NSNumber *, NSDictionary *> *))completion
+{
+	[self lookupAppsForAppIds:appIds country:country checkedCompletion:^(NSDictionary<NSNumber *, NSDictionary *> *apps, NSSet<NSNumber *> *checked) {
+		completion(apps);
+	}];
+}
+
++ (void)lookupAppsForAppIds:(NSArray<NSNumber *> *)appIds country:(NSString *)country checkedCompletion:(void (^)(NSDictionary<NSNumber *, NSDictionary *> *, NSSet<NSNumber *> *))completion
+{
+	if (country.length != 2) country = [self storeCountry];
 	NSMutableDictionary *found = [NSMutableDictionary dictionary];
-	if (appIds.count == 0) { BSMain(^{ completion(found); }); return; }
+	NSMutableSet *checked = [NSMutableSet set];
+	if (appIds.count == 0) { BSMain(^{ completion(found, checked); }); return; }
 
 	// itunes lookup bir istekte en fazla ~150 ID kabul eder; parça parça sorulur.
 	dispatch_group_t group = dispatch_group_create();
@@ -184,21 +234,23 @@ static NSDictionary *BSAppFromResult(NSDictionary *r)
 		NSURLComponents *components = [NSURLComponents componentsWithString:@"https://itunes.apple.com/lookup"];
 		components.queryItems = @[
 			[NSURLQueryItem queryItemWithName:@"id" value:[part componentsJoinedByString:@","]],
-			[NSURLQueryItem queryItemWithName:@"country" value:[self storeCountry]]
+			[NSURLQueryItem queryItemWithName:@"country" value:country]
 		];
 		dispatch_group_enter(group);
 		[self getJSON:components.URL completion:^(NSDictionary *json, NSString *errorMessage) {
 			NSArray *results = json[@"results"];
 			if ([results isKindOfClass:[NSArray class]]) {
+				// Bu parça cevap aldı: içinde olmayan ID'ler bu ülkenin mağazasında yok demektir.
+				@synchronized (found) { [checked addObjectsFromArray:part]; }
 				for (NSDictionary *r in results) {
-					NSDictionary *app = BSAppFromResult(r);
-					if (app) found[app[@"appId"]] = app;
+					NSMutableDictionary *app = [BSAppFromResult(r) mutableCopy];
+					if (app) { app[@"country"] = country; @synchronized (found) { found[app[@"appId"]] = app; } }
 				}
 			}
 			dispatch_group_leave(group);
 		}];
 	}
-	dispatch_group_notify(group, dispatch_get_main_queue(), ^{ completion(found); });
+	dispatch_group_notify(group, dispatch_get_main_queue(), ^{ completion(found, checked); });
 }
 
 #pragma mark - Sürüm listesi (sadece iTunes)

@@ -78,7 +78,7 @@ static NSString *BSDateString(id v)
 	if ([v isKindOfClass:[NSDate class]]) date = v;
 	else if ([v isKindOfClass:[NSString class]]) date = [iso dateFromString:v];
 	if (date) {
-		@synchronized (out) { return [out stringFromDate:date]; }
+		return BSDateText(date);
 	}
 	return BSString(v);
 }
@@ -90,6 +90,7 @@ static NSString *BSDateString(id v)
 - (NSString *)architectureDescription
 {
 	NSMutableArray *list = [NSMutableArray array];
+	if (self.architectures & BSArchARMv6) [list addObject:@"armv6"];
 	if (self.architectures & BSArchARMv7) [list addObject:@"armv7"];
 	if (self.architectures & BSArchARMv7s) [list addObject:@"armv7s"];
 	if (self.architectures & BSArchARM64) [list addObject:@"arm64"];
@@ -100,7 +101,7 @@ static NSString *BSDateString(id v)
 
 - (BOOL)contains32Bit
 {
-	return (self.architectures & (BSArchARMv7 | BSArchARMv7s)) != 0;
+	return (self.architectures & BSArch32BitMask) != 0;
 }
 
 // Önbellek için sözlüğe çevirme

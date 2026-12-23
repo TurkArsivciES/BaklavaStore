@@ -193,7 +193,7 @@ UIImage *BSIconForIPA(BSIPAInfo *info)
 	if (info.version) [parts addObject:[@"v" stringByAppendingString:info.version]];
 	if ([info contains32Bit]) [parts addObject:@"32-bit"];
 	[parts addObject:[NSByteCountFormatter stringFromByteCount:(long long)info.fileSize countStyle:NSByteCountFormatterCountStyleFile]];
-	if (info.fileDate) [parts addObject:[self.dateFormatter stringFromDate:info.fileDate]];
+	if (info.fileDate) [parts addObject:BSLocalDateText(info.fileDate, NO)];
 	if (!info.readable) [parts addObject:BSL(@"Unreadable")];
 	content.secondaryText = [parts componentsJoinedByString:@" · "];
 	content.secondaryTextProperties.color = [UIColor secondaryLabelColor];

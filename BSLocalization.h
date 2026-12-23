@@ -35,4 +35,10 @@ extern NSString *const BSLanguageDidChangeNotification;
 
 @end
 
+// Tarihler her yerde gün-ay-yıl biçiminde gösterilir: "23-12-2026".
+// Apple'ın sürüm tarihleri UTC'dir (yerel saatle gece yüklenen sürüm bir gün kayardı); dosya/yedek tarihleri yerel saat.
+NSString *BSDateText(NSDate *date);                       // UTC, "1 Ocak 2000"
+NSString *BSLocalDateText(NSDate *date, BOOL withTime);   // yerel saat, "1 Ocak 2000" (+ " 14:30")
+NSString *BSDateTimeText(NSDate *date);                   // yerel saat, "1 Ocak 2000 01:22:47" (sürüm listesi)
+
 #endif /* BSLOCALIZATION_H */

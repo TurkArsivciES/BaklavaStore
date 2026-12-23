@@ -1,9 +1,11 @@
 #import "BSFavoriteVersionsViewController.h"
 #import "BSFavorites.h"
 #import "BSStore.h"
+#import "BSInstallWatcher.h"
 #import "BSIconLoader.h"
 #import "BSLocalization.h"
 #import "UIViewController+BSAlerts.h"
+#import "BSDownloadLink.h"
 
 static NSString *BSText(id value)
 {
@@ -152,11 +154,14 @@ static long long BSLong(id value)
 		UIAction *copy = [UIAction actionWithTitle:BSL(@"Copy version ID") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a) {
 			[UIPasteboard generalPasteboard].string = BSText(v[@"versionId"]) ?: @"";
 		}];
+		UIAction *link = [UIAction actionWithTitle:BSL(@"Copy download link") image:[UIImage systemImageNamed:@"link"] identifier:nil handler:^(UIAction *a) {
+			[self bs_copyDownloadLinkForAppId:BSLong(v[@"appId"]) versionId:BSLong(v[@"versionId"])];
+		}];
 		UIAction *remove = [UIAction actionWithTitle:BSL(@"Remove from Favorites") image:[UIImage systemImageNamed:@"star.slash"] identifier:nil handler:^(UIAction *a) {
 			[BSFavorites removeFavoriteVersion:BSLong(v[@"versionId"]) appId:BSLong(v[@"appId"])];
 		}];
 		remove.attributes = UIMenuElementAttributesDestructive;
-		return [UIMenu menuWithTitle:@"" children:@[copy, remove]];
+		return [UIMenu menuWithTitle:@"" children:@[copy, link, remove]];
 	}];
 }
 
@@ -178,7 +183,7 @@ static long long BSLong(id value)
 		[BSStore downloadAppId:appId versionId:versionId completion:^(NSString *errorMessage) {
 			[self bs_hideProgressThen:^{
 				if (errorMessage) [self bs_showAlert:BSL(@"Download failed") message:errorMessage];
-				else [self bs_showAlert:BSL(@"Request sent") message:BSL(@"The App Store accepted the request. The download will start in the background; you can follow it on the home screen.\n\nIf the app is already installed, you may need to delete it first. If nothing appears, the details are in Documents/BaklavaStore/itunes-log.txt.")];
+				else [BSInstallWatcher watchAppId:appId bundleId:group[@"bundleId"] name:group[@"name"] artworkURL:group[@"artworkURL"] label:BSText(v[@"version"])];
 			}];
 		}];
 	}]];

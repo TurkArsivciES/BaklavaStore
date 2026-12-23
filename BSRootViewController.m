@@ -12,6 +12,15 @@
 #import "BSIconLoader.h"
 #import "BSPurchasesViewController.h"
 #import "BSIPADownloader.h"
+#import "BSiTunesVersions.h"
+#import "BSInstaller.h"
+#import "BSAppManager.h"
+#import "BSUpdates.h"
+#import "BSUpdatesViewController.h"
+#import "BSActivityBanner.h"
+#import "BSInstallWatcher.h"
+#import "BSSettingsViewController.h"
+#import "BSAppPageViewController.h"
 
 typedef NS_ENUM(NSInteger, BSSection) {
 	BSSectionDownload = 0,
@@ -51,13 +60,10 @@ static const NSUInteger kBSMinSearchLength = 2;
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"BaklavaStore";
-	UIBarButtonItem *backups = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"archivebox"] style:UIBarButtonItemStylePlain target:self action:@selector(showBackups)];
-	backups.accessibilityLabel = BSL(@"Backups");
-	UIBarButtonItem *library = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"books.vertical"] style:UIBarButtonItemStylePlain target:self action:@selector(showLibrary)];
-	library.accessibilityLabel = BSL(@"Library");
-	self.navigationItem.rightBarButtonItems = @[backups, library];
-	self.navigationItem.leftBarButtonItem = [self languageButton];
+	// Dil, ülke, günlük, yedekler ve kütüphane 1.5'te kendi sekmelerinde (Ayarlar, Kütüphane).
+	// Sekmenin adı "Uygulamalar", ekranın başlığı "BaklavaStore".
+	self.title = BSL(@"Apps");
+	self.navigationItem.title = @"BaklavaStore";
 	[self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"Cell"];
 
 	self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
@@ -73,6 +79,8 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadApps) name:UIApplicationWillEnterForegroundNotification object:nil];
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(favoritesChanged) name:BSFavoritesDidChangeNotification object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(installStateChanged:) name:BSInstallWatcherDidChangeNotification object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(storeCountryChanged) name:BSStoreCountryDidChangeNotification object:nil];
 	[self reloadApps];
 }
 
@@ -108,6 +116,96 @@ static const NSUInteger kBSMinSearchLength = 2;
 	self.installedIds = [NSSet setWithArray:[list valueForKey:@"bundleId"]];
 	[self applyFilter];
 	[self.refreshControl endRefreshing];
+	[self refreshUpdateCount];
+}
+
+#pragma mark - Kurulum ilerlemesi
+
+// App Store kurulumu ilerledikçe ilgili satırların alt yazısı güncellenir.
+- (void)installStateChanged:(NSNotification *)note
+{
+	NSString *bundleId = note.userInfo[@"bundleId"];
+	NSMutableArray *rows = [NSMutableArray array];
+	for (NSIndexPath *indexPath in self.tableView.indexPathsForVisibleRows) {
+		NSDictionary *app = [self appAtIndexPath:indexPath];
+		if ([app[@"bundleId"] isEqualToString:bundleId]) [rows addObject:indexPath];
+	}
+	// Kurulum bitince (izleme durunca) kurulu uygulamalar listesi yenilenir: yeni uygulama ya da yeni sürüm görünsün.
+	if (![BSInstallWatcher statusTextForBundleId:bundleId]) { [self reloadApps]; return; }
+	if (rows.count) [self.tableView reconfigureRowsAtIndexPaths:rows];
+}
+
+- (NSString *)subtitleForInstalledBundleId:(NSString *)bundleId fallback:(NSString *)fallback
+{
+	return [BSInstallWatcher statusTextForBundleId:bundleId] ?: fallback;
+}
+
+#pragma mark - Güncellemeler
+
+// Arka planda sessiz kontrol: sadece "Güncellemeler (n)" satırı güncellenir.
+- (void)refreshUpdateCount
+{
+	__weak typeof(self) weakSelf = self;
+	[BSUpdates checkApps:self.apps completion:^(NSArray<NSDictionary *> *updates, NSString *errorMessage) {
+		[weakSelf reloadDownloadSection];
+	}];
+}
+
+- (void)reloadDownloadSection
+{
+	for (NSInteger section = 0; section < [self numberOfSectionsInTableView:self.tableView]; section++) {
+		if ([self sectionKind:section] != BSSectionDownload) continue;
+		[UIView performWithoutAnimation:^{
+			[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:section] withRowAnimation:UITableViewRowAnimationNone];
+		}];
+	}
+}
+
+- (void)showUpdates
+{
+	BSUpdatesViewController *vc = [[BSUpdatesViewController alloc] initWithApps:self.apps];
+	__weak typeof(self) weakSelf = self;
+	vc.onChange = ^{ [weakSelf reloadDownloadSection]; };
+	vc.onUpdate = ^(NSDictionary *u) {
+		// App Store yolu; başarısız olursa "Doğrudan kur" önerilir (startDownloadAppId içinde).
+		[weakSelf startDownloadForApp:u versionId:0 label:u[@"latest"]];
+	};
+	vc.onUpdateAll = ^(NSArray<NSDictionary *> *updates) { [weakSelf updateAll:updates]; };
+	vc.onChooseVersion = ^(NSDictionary *u, UIView *view) {
+		[weakSelf lookupAndChooseVersionForApp:@{@"name": u[@"name"], @"bundleId": u[@"bundleId"]} fromView:view];
+	};
+	[self.navigationController pushViewController:vc animated:YES];
+}
+
+// Güncellemeler sırayla App Store'a gönderilir; sonunda kısa bir özet gösterilir.
+- (void)updateAll:(NSArray<NSDictionary *> *)updates
+{
+	if (!updates.count) return;
+	NSMutableArray *failed = [NSMutableArray array];
+	__block NSUInteger index = 0;
+	__block void (^next)(void);
+	__weak __block void (^weakNext)(void);
+	next = ^{
+		if (index >= updates.count) {
+			[self hideProgressThen:^{
+				NSString *message = failed.count ? BSLF(@"%lu of %lu requests were sent. These failed:\n%@", (unsigned long)(updates.count - failed.count), (unsigned long)updates.count, [failed componentsJoinedByString:@"\n"])
+				                                 : BSLF(@"%lu update requests were sent. You can follow them at the top of the screen and on the home screen.", (unsigned long)updates.count);
+				[self showAlert:BSL(@"Update all") message:message];
+			}];
+			next = nil;
+			return;
+		}
+		NSDictionary *u = updates[index++];
+		[self showProgress:BSLF(@"Sending request (%@)…", u[@"name"])];
+		[BSStore downloadAppId:[u[@"appId"] longLongValue] versionId:0 completion:^(NSString *errorMessage) {
+			if (errorMessage) [failed addObject:[NSString stringWithFormat:@"• %@", u[@"name"]]];
+			else [BSInstallWatcher watchBundleId:u[@"bundleId"] name:u[@"name"] artworkURL:u[@"artworkURL"] label:u[@"latest"]];
+			void (^go)(void) = weakNext;
+			if (go) go();
+		}];
+	};
+	weakNext = next;
+	next();
 }
 
 - (void)favoritesChanged
@@ -243,7 +341,7 @@ static const NSUInteger kBSMinSearchLength = 2;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	switch ([self sectionKind:section]) {
-		case BSSectionDownload:  return 2;   // link/ID ile indir, satın alınanlar
+		case BSSectionDownload:  return 2;   // link/ID ile indir, satın alınanlar (güncellemeler kendi sekmesinde)
 		case BSSectionFavorites: return self.filteredFavorites.count + (self.favoriteVersionCount ? 1 : 0);
 		case BSSectionAppStore:  return [self storeShowsStatusRow] ? 1 : self.storeResults.count;
 		case BSSectionInstalled: return self.filteredApps.count;
@@ -291,6 +389,14 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 	switch ([self sectionKind:indexPath.section]) {
 		case BSSectionDownload: {
+			if (indexPath.row == 2) {
+				NSInteger count = [BSUpdates lastCount];
+				content.text = count > 0 ? BSLF(@"Updates (%ld)", (long)count) : BSL(@"Updates");
+				content.secondaryText = count < 0 ? BSL(@"Check installed apps for newer versions") : (count ? BSL(@"Newer versions are available on the App Store") : BSL(@"All apps are up to date."));
+				content.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath.circle.fill"];
+				if (count > 0) content.imageProperties.tintColor = [UIColor systemOrangeColor];
+				break;
+			}
 			if (indexPath.row == 1) {
 				content.text = BSL(@"Purchased Apps");
 				content.secondaryText = BSL(@"Apps this Apple ID has downloaded before");
@@ -315,9 +421,11 @@ static const NSUInteger kBSMinSearchLength = 2;
 			NSDictionary *app = self.filteredFavorites[indexPath.row];
 			BOOL installed = [self.installedIds containsObject:app[@"bundleId"]];
 			content.text = app[@"name"] ?: app[@"bundleId"];
-			content.secondaryText = installed ? app[@"bundleId"] : BSLF(@"Not installed · %@", app[@"bundleId"]);
+			NSString *installedVersion = installed ? [BSBackup installedVersionForBundleId:app[@"bundleId"]] : nil;
+			content.secondaryText = [self subtitleForInstalledBundleId:app[@"bundleId"] fallback:installed ? (installedVersion ? BSLF(@"Installed: %@", installedVersion) : app[@"bundleId"]) : BSLF(@"Not installed · %@", app[@"bundleId"])];
 			content.image = [self iconForBundleId:app[@"bundleId"] artworkURL:app[@"artworkURL"] indexPath:indexPath];
 			[self configureAppContent:content];
+			if (installed) cell.accessoryView = [self openButtonForBundleId:app[@"bundleId"]];
 			break;
 		}
 		case BSSectionAppStore: {
@@ -345,7 +453,7 @@ static const NSUInteger kBSMinSearchLength = 2;
 			if (app[@"seller"]) [details addObject:app[@"seller"]];
 			if (app[@"version"]) [details addObject:[@"v" stringByAppendingString:app[@"version"]]];
 			if ([app[@"paid"] boolValue]) [details addObject:app[@"price"] ?: BSL(@"Paid")];
-			content.secondaryText = [details componentsJoinedByString:@" · "];
+			content.secondaryText = [self subtitleForInstalledBundleId:app[@"bundleId"] fallback:[details componentsJoinedByString:@" · "]];
 			content.secondaryTextProperties.numberOfLines = 1;
 			content.image = [self iconForBundleId:app[@"bundleId"] artworkURL:app[@"artworkURL"] indexPath:indexPath];
 			[self configureAppContent:content];
@@ -354,9 +462,11 @@ static const NSUInteger kBSMinSearchLength = 2;
 		case BSSectionInstalled: {
 			NSDictionary *app = self.filteredApps[indexPath.row];
 			content.text = app[@"name"];
-			content.secondaryText = app[@"bundleId"];
+			NSString *installed = [BSBackup installedVersionForBundleId:app[@"bundleId"]];
+			content.secondaryText = [self subtitleForInstalledBundleId:app[@"bundleId"] fallback:installed ? BSLF(@"Installed: %@", installed) : app[@"bundleId"]];
 			content.image = [self iconForBundleId:app[@"bundleId"] artworkURL:nil indexPath:indexPath];
 			[self configureAppContent:content];
+			cell.accessoryView = [self openButtonForBundleId:app[@"bundleId"]];
 			break;
 		}
 	}
@@ -401,14 +511,16 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 	NSDictionary *app = [self appAtIndexPath:indexPath];
 	if (!app) return;
-	if (kind == BSSectionAppStore) {
-		[self showStoreActionsForApp:app fromView:cellView];
-	} else if ([self.installedIds containsObject:app[@"bundleId"]]) {
-		[self showActionsForApp:app fromView:cellView];
-	} else {
-		// Kurulu olmayan favori
-		[self showStoreActionsForApp:app fromView:cellView];
-	}
+	(void)cellView;
+	// 1.5: her uygulama (kurulu, favori, App Store sonucu) kendi sayfasında açılır.
+	[self showPageForApp:app];
+}
+
+- (void)showPageForApp:(NSDictionary *)app
+{
+	if (self.searchController.isActive) [self.searchController.searchBar resignFirstResponder];
+	BSAppPageViewController *page = [[BSAppPageViewController alloc] initWithApp:app host:self];
+	[self.navigationController pushViewController:page animated:YES];
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -489,29 +601,122 @@ static const NSUInteger kBSMinSearchLength = 2;
 	NSString *version = [BSBackup installedVersionForBundleId:bundleId];
 	NSString *message = version ? [NSString stringWithFormat:BSL(@"Installed version: %@"), version] : bundleId;
 	NSUInteger backupCount = [[BSBackup allBackups] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"bundleId == %@", bundleId]].count;
+	NSUInteger cachedCount = [BSAppManager cachedIPACountForBundleId:bundleId];
 
 	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:app[@"name"] message:message preferredStyle:UIAlertControllerStyleActionSheet];
-	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Download an older version") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Open") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		if (![BSAppManager openBundleId:bundleId]) [self showAlert:BSL(@"Couldn't open the app") message:bundleId];
+	}]];
+	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Upgrade / Downgrade") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 		[self lookupAndChooseVersionForApp:app fromView:view];
 	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Back up data") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 		[self backupApp:app];
 	}]];
+	NSString *backupsTitle = backupCount ? [NSString stringWithFormat:BSL(@"Show backups (%lu)"), (unsigned long)backupCount] : BSL(@"Manage backups");
+	[sheet addAction:[UIAlertAction actionWithTitle:backupsTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		BSBackupsViewController *vc = [[BSBackupsViewController alloc] initWithBundleId:bundleId];
+		[self.navigationController pushViewController:vc animated:YES];
+	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Export as IPA") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
 		[self chooseIPAExportForApp:app fromView:view];
 	}]];
-	if (backupCount > 0) {
-		NSString *title = [NSString stringWithFormat:BSL(@"Show backups (%lu)"), (unsigned long)backupCount];
-		[sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-			BSBackupsViewController *vc = [[BSBackupsViewController alloc] initWithBundleId:bundleId];
-			[self.navigationController pushViewController:vc animated:YES];
+	[sheet addAction:[self favoriteActionForApp:app]];
+	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Clear all app data") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+		[self confirmClearDataForApp:app];
+	}]];
+	if (cachedCount > 0) {
+		[sheet addAction:[UIAlertAction actionWithTitle:BSLF(@"Delete saved IPAs (%lu)", (unsigned long)cachedCount) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+			[self confirmDeleteCachedIPAsForApp:app count:cachedCount];
 		}]];
 	}
-	[sheet addAction:[self favoriteActionForApp:app]];
+	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Delete app") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+		[self confirmUninstallApp:app];
+	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	sheet.popoverPresentationController.sourceView = view ?: self.view;
 	sheet.popoverPresentationController.sourceRect = view ? view.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
 	[[self topPresenter] presentViewController:sheet animated:YES completion:nil];
+}
+
+#pragma mark - Uygulama yönetimi (aç, temizle, sil)
+
+// Geri alınamaz işlemlerden önce: "Önce yedekle" seçeneği de sunulur.
+- (void)confirm:(NSString *)title message:(NSString *)message action:(NSString *)actionTitle app:(NSDictionary *)app then:(void (^)(void))perform
+{
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	if (app) {
+		[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Back up first, then continue") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+			[self showProgress:[NSString stringWithFormat:BSL(@"Backing up %@…"), app[@"name"]]];
+			[BSBackup backupBundleId:app[@"bundleId"] completion:^(BSBackupInfo *backup, NSString *errorMessage) {
+				[self hideProgressThen:^{
+					if (errorMessage) { [self showAlert:BSL(@"Backup failed") message:[errorMessage stringByAppendingFormat:@"\n\n%@", BSL(@"Nothing was deleted.")]]; return; }
+					perform();
+				}];
+			}];
+		}]];
+	}
+	[alert addAction:[UIAlertAction actionWithTitle:actionTitle style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) { perform(); }]];
+	[[self topPresenter] presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmClearDataForApp:(NSDictionary *)app
+{
+	NSString *bundleId = app[@"bundleId"];
+	[self confirm:BSL(@"Clear all app data?") message:BSLF(@"All data of %@ (saves, settings, logins) will be deleted. The app stays installed. This can't be undone.", app[@"name"])
+	       action:BSL(@"Clear data") app:app then:^{
+		[self showProgress:BSL(@"Clearing data…")];
+		[BSAppManager clearDataForBundleId:bundleId completion:^(NSString *errorMessage) {
+			[self hideProgressThen:^{
+				if (errorMessage) [self showAlert:BSL(@"Couldn't clear all data") message:errorMessage];
+				else [self showAlert:BSL(@"Data cleared") message:BSLF(@"%@ will start fresh the next time it opens. If it is open now, close it from the app switcher first.", app[@"name"])];
+			}];
+		}];
+	}];
+}
+
+- (void)confirmDeleteCachedIPAsForApp:(NSDictionary *)app count:(NSUInteger)count
+{
+	[self confirm:BSL(@"Delete saved IPAs?") message:BSLF(@"%lu IPA files of %@ in the IPA Library will be deleted. The installed app isn't affected.", (unsigned long)count, app[@"name"])
+	       action:BSL(@"Delete") app:nil then:^{
+		NSUInteger deleted = [BSAppManager deleteCachedIPAsForBundleId:app[@"bundleId"]];
+		[self showAlert:BSL(@"Deleted") message:BSLF(@"%lu IPA files were deleted.", (unsigned long)deleted)];
+	}];
+}
+
+- (void)confirmUninstallApp:(NSDictionary *)app
+{
+	NSString *bundleId = app[@"bundleId"];
+	[self confirm:BSLF(@"Delete %@?", app[@"name"]) message:BSL(@"The app and all its data will be deleted. You can back up its data first and restore it after installing another version.")
+	       action:BSL(@"Delete app") app:app then:^{
+		[self showProgress:BSL(@"Deleting the app…")];
+		[BSAppManager uninstallBundleId:bundleId completion:^(NSString *errorMessage) {
+			[self hideProgressThen:^{
+				if (errorMessage) { [self showAlert:BSL(@"Couldn't delete the app") message:errorMessage]; return; }
+				[self reloadApps];
+			}];
+		}];
+	}];
+}
+
+// Satırdaki "AÇ" düğmesi
+- (UIButton *)openButtonForBundleId:(NSString *)bundleId
+{
+	UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
+	config.title = BSL(@"OPEN");
+	config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+	config.contentInsets = NSDirectionalEdgeInsetsMake(5, 14, 5, 14);
+	config.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+		NSMutableDictionary *a = [attributes mutableCopy];
+		a[NSFontAttributeName] = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+		return a;
+	};
+	UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+		if (![BSAppManager openBundleId:bundleId]) [self showAlert:BSL(@"Couldn't open the app") message:bundleId];
+	}]];
+	[button sizeToFit];
+	return button;
 }
 
 - (void)lookupAndChooseVersionForApp:(NSDictionary *)app fromView:(UIView *)view
@@ -606,6 +811,13 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 - (void)showLibrary
 {
+	// Sekmeli düzende Kütüphane kendi sekmesinde (3.); sekme yoksa eskisi gibi açılır.
+	UITabBarController *tabs = self.tabBarController;
+	if (tabs.viewControllers.count > 2) {
+		[tabs dismissViewControllerAnimated:YES completion:nil];
+		tabs.selectedIndex = 2;
+		return;
+	}
 	[self.navigationController pushViewController:[BSLibraryViewController new] animated:YES];
 }
 
@@ -627,10 +839,98 @@ static const NSUInteger kBSMinSearchLength = 2;
 		a.state = [chosen isEqualToString:lang] ? UIMenuElementStateOn : UIMenuElementStateOff;
 		[actions addObject:a];
 	}
-	UIMenu *menu = [UIMenu menuWithTitle:BSL(@"Language") children:actions];
+	UIMenu *languageMenu = [UIMenu menuWithTitle:BSL(@"Language") image:[UIImage systemImageNamed:@"character.bubble"] identifier:nil options:0 children:actions];
+	UIMenu *menu = [UIMenu menuWithTitle:@"" children:@[languageMenu, [self storeCountryMenu]]];
 	UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"globe"] menu:menu];
-	item.accessibilityLabel = BSL(@"Language");
+	item.accessibilityLabel = BSL(@"Language and App Store country");
 	return item;
+}
+
+#pragma mark - Mağaza ülkesi
+
+// Arama, uygulama bilgileri ve simgeler bu ülkenin App Store'undan gelir (Türkiye'de olmayan uygulamalar için).
+- (UIMenu *)storeCountryMenu
+{
+	NSString *chosen = [BSStore preferredStoreCountry];
+	NSLocale *locale = [NSLocale localeWithLocaleIdentifier:[BSLocalization currentLanguage]];
+	NSString *deviceCountry = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] ?: @"US";
+	NSString *deviceName = [locale displayNameForKey:NSLocaleCountryCode value:deviceCountry] ?: deviceCountry;
+	__weak typeof(self) weakSelf = self;
+	NSMutableArray *actions = [NSMutableArray array];
+	UIAction *automatic = [UIAction actionWithTitle:BSLF(@"Automatic (%@)", deviceName) image:nil identifier:nil handler:^(UIAction *a) {
+		[weakSelf chooseStoreCountry:nil];
+	}];
+	automatic.state = chosen ? UIMenuElementStateOff : UIMenuElementStateOn;
+	[actions addObject:automatic];
+	NSMutableArray *countries = [NSMutableArray array];
+	for (NSString *code in [BSStore selectableStoreCountries]) {
+		NSString *name = [locale displayNameForKey:NSLocaleCountryCode value:code.uppercaseString] ?: code.uppercaseString;
+		UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%@ (%@)", name, code.uppercaseString] image:nil identifier:nil handler:^(UIAction *action) {
+			[weakSelf chooseStoreCountry:code];
+		}];
+		a.state = [chosen isEqualToString:code] ? UIMenuElementStateOn : UIMenuElementStateOff;
+		[countries addObject:a];
+	}
+	[countries sortUsingComparator:^NSComparisonResult(UIAction *x, UIAction *y) { return [x.title localizedCaseInsensitiveCompare:y.title]; }];
+	[actions addObjectsFromArray:countries];
+	NSString *title = chosen ? BSLF(@"App Store country: %@", chosen.uppercaseString) : BSL(@"App Store country");
+	return [UIMenu menuWithTitle:title image:[UIImage systemImageNamed:@"flag"] identifier:nil options:0 children:actions];
+}
+
+- (void)chooseStoreCountry:(NSString *)code
+{
+	[BSStore setPreferredStoreCountry:code];
+	[self storeCountryChanged];
+}
+
+- (void)storeCountryChanged
+{
+	// Gösterilen arama sonuçları yeni ülkenin mağazasından tekrar alınsın.
+	self.storeQuery = nil;
+	[self updateSearchResultsForSearchController:self.searchController];
+}
+
+#pragma mark - Günlük (log)
+
+- (UIBarButtonItem *)logButton
+{
+	UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.text.magnifyingglass"] menu:nil];
+	__weak typeof(self) weakSelf = self;
+	__weak UIBarButtonItem *weakItem = item;
+	UIAction *share = [UIAction actionWithTitle:BSL(@"Share log") image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil handler:^(UIAction *a) {
+		[weakSelf shareLogFrom:weakItem];
+	}];
+	UIAction *clear = [UIAction actionWithTitle:BSL(@"Clear log") image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *a) {
+		[weakSelf confirmClearLog];
+	}];
+	clear.attributes = UIMenuElementAttributesDestructive;
+	item.menu = [UIMenu menuWithTitle:BSL(@"Log (BaklavaStore-log.txt)") children:@[share, clear]];
+	item.accessibilityLabel = BSL(@"Log");
+	return item;
+}
+
+- (void)shareLogFrom:(UIBarButtonItem *)item
+{
+	NSString *path = [BSiTunesVersions prepareLogForSharing];
+	if (!path) {
+		[self showAlert:BSL(@"Couldn't share the log") message:BSL(@"The log file couldn't be prepared.")];
+		return;
+	}
+	UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+	share.popoverPresentationController.barButtonItem = item;
+	[self presentViewController:share animated:YES completion:nil];
+}
+
+- (void)confirmClearLog
+{
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Clear the log?")
+	                                                               message:BSL(@"All records in BaklavaStore-log.txt will be deleted. If you are reporting a problem, share the log first.")
+	                                                        preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+		[BSiTunesVersions clearLog];
+	}]];
+	[self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)showPurchases
@@ -640,9 +940,8 @@ static const NSUInteger kBSMinSearchLength = 2;
 	vc.onSelect = ^(NSDictionary *app, UIView *sourceView) {
 		BSRootViewController *me = weakSelf;
 		if (!me) return;
-		// Kurulu uygulamada yedekleme gibi tüm işlemler, kurulu değilse sürüm seçme menüsü
-		if ([me.installedIds containsObject:app[@"bundleId"]]) [me showActionsForApp:app fromView:sourceView];
-		else [me showStoreActionsForApp:app fromView:sourceView];
+		// Satın alınan uygulama da kendi sayfasında açılır (Satın Alınanlar ekranının üstüne).
+		[me showPageForApp:app];
 	};
 	[self.navigationController pushViewController:vc animated:YES];
 }
@@ -681,10 +980,13 @@ static const NSUInteger kBSMinSearchLength = 2;
 	NSString *title = app[@"name"] ? [NSString stringWithFormat:@"%@ %@", app[@"name"], label] : label;
 	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:[NSString stringWithFormat:@"ID: %lld", versionId] preferredStyle:UIAlertControllerStyleActionSheet];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Install (via the App Store)") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self startDownloadAppId:appId versionId:versionId label:label];
+		[self startDownloadForApp:app versionId:versionId label:label];
+	}]];
+	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Install directly (IPA + installd)") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		[self downloadIPAForApp:app versionId:versionId version:version thenInstall:YES];
 	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Download as IPA") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self downloadIPAForApp:app versionId:versionId version:version];
+		[self downloadIPAForApp:app versionId:versionId version:version thenInstall:NO];
 	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	sheet.popoverPresentationController.sourceView = self.view;
@@ -693,44 +995,51 @@ static const NSUInteger kBSMinSearchLength = 2;
 	[[self topPresenter] presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)downloadIPAForApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version
+- (void)downloadIPAForApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version thenInstall:(BOOL)install
 {
-	UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Download as IPA") message:BSL(@"Asking iTunes for the download…") preferredStyle:UIAlertControllerStyleAlert];
-	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-		[BSIPADownloader cancel];
-	}]];
-	[[self topPresenter] presentViewController:alert animated:YES completion:nil];
-
+	if ([BSIPADownloader isDownloading]) {
+		[self showAlert:BSL(@"Another download is in progress") message:BSL(@"BaklavaStore downloads one IPA at a time. Wait for it to finish (or cancel it from the card at the top), then try again.")];
+		return;
+	}
+	// Ekranı kaplayan pencere yerine üstte bir kart: indirme sürerken uygulama kullanılabilir.
+	NSString *bannerId = @"ipa-download";
+	NSString *name = [app[@"name"] length] ? app[@"name"] : [NSString stringWithFormat:@"ID %@", app[@"appId"]];
+	NSString *title = version.length ? [NSString stringWithFormat:@"%@ %@", name, version] : name;
+	UIImage *icon = BSCachedRemoteIcon(app[@"artworkURL"]) ?: BSInstalledAppIcon(app[@"bundleId"]);
 	__block NSString *currentStatus = BSL(@"Asking iTunes for the download…");
-	__weak UIAlertController *weakAlert = alert;
+	[BSActivityBanner showItem:bannerId title:title detail:currentStatus fraction:-1 icon:icon cancel:^{
+		[BSIPADownloader cancel];
+	} tap:nil];
+
 	[BSIPADownloader downloadAppId:[app[@"appId"] longLongValue] versionId:versionId name:app[@"name"] version:version status:^(NSString *status) {
 		currentStatus = status;
-		weakAlert.message = status;
+		[BSActivityBanner updateItem:bannerId detail:status fraction:-1];
 	} progress:^(long long done, long long total) {
 		NSString *doneText = [NSByteCountFormatter stringFromByteCount:done countStyle:NSByteCountFormatterCountStyleFile];
 		if (total > 0) {
 			NSString *totalText = [NSByteCountFormatter stringFromByteCount:total countStyle:NSByteCountFormatterCountStyleFile];
-			weakAlert.message = [NSString stringWithFormat:@"%@\n%d%% · %@ / %@", currentStatus, (int)(done * 100 / total), doneText, totalText];
+			[BSActivityBanner updateItem:bannerId detail:[NSString stringWithFormat:@"%d%% · %@ / %@", (int)(done * 100 / total), doneText, totalText] fraction:(double)done / total];
 		} else {
-			weakAlert.message = [NSString stringWithFormat:@"%@\n%@", currentStatus, doneText];
+			[BSActivityBanner updateItem:bannerId detail:[NSString stringWithFormat:@"%@ · %@", currentStatus, doneText] fraction:-1];
 		}
 	} completion:^(NSString *ipaPath, NSString *errorMessage) {
-		void (^show)(void) = ^{
-			if (!ipaPath) {
-				if (![errorMessage isEqualToString:BSL(@"The download was cancelled.")]) [self showAlert:BSL(@"Couldn't download the IPA") message:errorMessage];
-				return;
-			}
-			NSString *message = BSLF(@"%@ was saved to the IPA Library.\n\nThe IPA is encrypted: it only works on devices signed in with this Apple ID.", ipaPath.lastPathComponent);
-			UIAlertController *done = [UIAlertController alertControllerWithTitle:BSL(@"IPA downloaded") message:message preferredStyle:UIAlertControllerStyleAlert];
-			[done addAction:[UIAlertAction actionWithTitle:BSL(@"OK") style:UIAlertActionStyleCancel handler:nil]];
-			[done addAction:[UIAlertAction actionWithTitle:BSL(@"Open Library") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-				[self showLibrary];
-			}]];
-			[[self topPresenter] presentViewController:done animated:YES completion:nil];
-		};
-		UIAlertController *progress = weakAlert;
-		if (progress.presentingViewController && !progress.isBeingDismissed) [progress.presentingViewController dismissViewControllerAnimated:YES completion:show];
-		else show();
+		if (!ipaPath) {
+			BOOL cancelled = [errorMessage isEqualToString:BSL(@"The download was cancelled.")];
+			if (cancelled) { [BSActivityBanner removeItem:bannerId]; return; }
+			[BSActivityBanner finishItem:bannerId success:NO detail:BSL(@"Couldn't download the IPA") removeAfter:4 tap:nil];
+			[self showAlert:BSL(@"Couldn't download the IPA") message:errorMessage];
+			return;
+		}
+		if (install) {
+			[BSActivityBanner removeItem:bannerId];
+			[self installIPAAtPath:ipaPath bundleId:app[@"bundleId"] name:app[@"name"] appId:[app[@"appId"] longLongValue] versionId:versionId label:version];
+			return;
+		}
+		__weak typeof(self) weakSelf = self;
+		[BSActivityBanner finishItem:bannerId success:YES detail:BSL(@"Saved to the IPA Library · Tap to open") removeAfter:8 tap:^{
+			[BSActivityBanner removeItem:bannerId];
+			[weakSelf showLibrary];
+		}];
 	}];
 }
 
@@ -762,7 +1071,7 @@ static const NSUInteger kBSMinSearchLength = 2;
 		[self promptVersionIdForAppId:appId];
 	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Download the latest version") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self startDownloadAppId:appId versionId:0 label:BSL(@"latest version")];
+		[self startDownloadForApp:app versionId:0 label:BSL(@"latest version")];
 	}]];
 	if ([app[@"bundleId"] length] > 0) [sheet addAction:[self favoriteActionForApp:app]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
@@ -825,12 +1134,57 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 - (void)startDownloadAppId:(long long)appId versionId:(long long)versionId label:(NSString *)label
 {
+	[self startDownloadForApp:@{@"appId": @(appId)} versionId:versionId label:label];
+}
+
+// app: appId (zorunlu), bundleId/name/artworkURL (biliniyorsa; ilerleme kartında kullanılır)
+- (void)startDownloadForApp:(NSDictionary *)app versionId:(long long)versionId label:(NSString *)label
+{
+	long long appId = [app[@"appId"] longLongValue];
 	[self showProgress:[NSString stringWithFormat:BSL(@"Sending request (%@)…"), label]];
 	[BSStore downloadAppId:appId versionId:versionId completion:^(NSString *errorMessage) {
 		[self hideProgressThen:^{
-			if (errorMessage) [self showAlert:BSL(@"Download failed") message:errorMessage];
-			else [self showAlert:BSL(@"Request sent") message:BSL(@"The App Store accepted the request. The download will start in the background; you can follow it on the home screen.\n\nIf the app is already installed, you may need to delete it first. If nothing appears, the details are in Documents/BaklavaStore/itunes-log.txt.")];
+			if (errorMessage) {
+				// App Store yolu olmadıysa (ör. Payment Sheet Failed) IPA indirip installd ile kurmayı öner.
+				UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Download failed")
+				                                                               message:[errorMessage stringByAppendingFormat:@"\n\n%@", BSL(@"You can try installing it directly instead: BaklavaStore downloads the IPA and installs it with installd, without the App Store's payment sheet.")]
+				                                                        preferredStyle:UIAlertControllerStyleAlert];
+				[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+				[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Install directly") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+					[self downloadIPAForApp:app versionId:versionId version:(versionId > 0 ? label : nil) thenInstall:YES];
+				}]];
+				[[self topPresenter] presentViewController:alert animated:YES completion:nil];
+				return;
+			}
+			// Uyarı yerine üstte ilerleme kartı: ana ekrandaki indirme BaklavaStore'da da görünür.
+			BOOL versionLabel = versionId > 0 && label.length;
+			[BSInstallWatcher watchAppId:appId bundleId:app[@"bundleId"] name:app[@"name"] artworkURL:app[@"artworkURL"] label:versionLabel ? label : nil];
 		}];
+	}];
+}
+
+#pragma mark - installd ile kurulum
+
+- (void)installIPAAtPath:(NSString *)path bundleId:(NSString *)bundleId name:(NSString *)name appId:(long long)appId versionId:(long long)versionId label:(NSString *)label
+{
+	NSString *bannerId = [@"installd:" stringByAppendingString:path.lastPathComponent];
+	NSString *displayName = name.length ? name : path.lastPathComponent;
+	NSString *title = label.length ? [NSString stringWithFormat:@"%@ %@", displayName, label] : displayName;
+	[BSActivityBanner showItem:bannerId title:title detail:BSL(@"Installing with installd…") fraction:-1 icon:BSInstalledAppIcon(bundleId) cancel:nil tap:nil];
+	[BSInstaller installIPAAtPath:path bundleId:bundleId status:^(NSString *status) {
+		[BSActivityBanner updateItem:bannerId detail:status fraction:-1];
+	} completion:^(NSString *errorMessage) {
+		if (errorMessage) {
+			[BSActivityBanner finishItem:bannerId success:NO detail:BSL(@"Installation failed") removeAfter:4 tap:nil];
+			NSString *message = [errorMessage stringByAppendingFormat:@"\n\n%@", BSLF(@"The IPA is kept in the IPA Library (%@).", path.lastPathComponent)];
+			[self showAlert:BSL(@"Installation failed") message:message];
+			return;
+		}
+		[BSActivityBanner finishItem:bannerId success:YES detail:BSL(@"Installed · Tap to open") removeAfter:6 tap:^{
+			[BSAppManager openBundleId:bundleId];
+			[BSActivityBanner removeItem:bannerId];
+		}];
+		[self reloadApps];
 	}];
 }
 
@@ -871,8 +1225,9 @@ static const NSUInteger kBSMinSearchLength = 2;
 - (UIViewController *)topPresenter
 {
 	// Başka bir ekran (ör. Satın Alınanlar) üstteyse pencereler onun üzerinden açılır.
-	UIViewController *vc = self;
-	if (!self.view.window && self.navigationController.topViewController) vc = self.navigationController.topViewController;
+	// Sekmeli düzende bu ekran görünmüyor olabilir (ör. Güncellemeler sekmesinden indirme): en üstteki denetleyiciden aç.
+	UIViewController *vc = self.view.window.rootViewController ?: self.tabBarController ?: self;
+	if (!self.view.window && !self.tabBarController && self.navigationController.topViewController) vc = self.navigationController.topViewController;
 	while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed)
 		vc = vc.presentedViewController;
 	return vc;

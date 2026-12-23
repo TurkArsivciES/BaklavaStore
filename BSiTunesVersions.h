@@ -14,7 +14,7 @@
 // Cevaptaki softwareVersionExternalIdentifiers = Apple'ın o uygulama için verdiği TÜM sürüm ID'leri.
 // Sadece bu Apple ID'nin "sahip olduğu" (daha önce indirdiği / satın aldığı) uygulamalarda çalışır.
 //
-// Her deneme Documents/BaklavaStore/itunes-log.txt dosyasına yazılır (sorun bulmak için).
+// Her deneme Documents/BaklavaStore/BaklavaStore-log.txt dosyasına yazılır (sorun bulmak için).
 
 @interface BSiTunesVersions : NSObject
 
@@ -43,6 +43,22 @@
 // (sürüm listesinde "bilinmeyen" kalan sürümler için yedek yol). Arka plan thread'inden çağrılabilir.
 + (void)learnInfoFromIPA:(NSString *)path appId:(long long)appId versionId:(long long)versionId;
 
+// Sürümün kod imzasını okur (iOS 15+ "code signature version is no longer supported" kontrolü).
+// İmza çalıştırılabilir dosyanın sonunda olduğu için o dosyanın sıkıştırılmış hâli baştan sona indirilir
+// (diske yazılmaz). Sonuç sürüm bilgisine kaydedilir: sigChecked, sigModern, sigCDVersion, sigEntitlements, sigDER.
+// Aynı anda tek kontrol yapılır. İptal edilirse ikisi de nil gelir. Callback'ler ana thread'de.
++ (void)checkSignatureForAppId:(long long)appId versionId:(long long)versionId
+                      progress:(void (^)(long long done, long long total))progress
+                    completion:(void (^)(NSDictionary *fields, NSString *problem))completion;
++ (void)cancelSignatureCheck;
+
+// Kod imzası build ve tarihle birlikte otomatik sorulsun mu (varsayılan: evet). Sadece hızlı yollar kullanılır.
++ (BOOL)autoSignatureCheck;
++ (void)setAutoSignatureCheck:(BOOL)enabled;
+// Sürüm bilgisi tamam mı (tekrar sorulması gerekmiyor mu)
++ (BOOL)isInfoComplete:(NSDictionary *)info;
++ (BOOL)isCheckingSignature;
+
 // Daha önce bulunmuş sürüm bilgisi (yoksa nil)
 + (NSDictionary *)cachedInfoForAppId:(long long)appId versionId:(long long)versionId;
 
@@ -57,8 +73,27 @@
 // Günlük dosyasının yolu
 + (NSString *)logPath;
 
+// Paylaşmak için günlüğün başına sürüm ve cihaz bilgisi eklenmiş bir kopyasını hazırlar (geçici dosya yolu, hata olursa nil).
++ (NSString *)prepareLogForSharing;
+
+// Günlüğü siler.
++ (void)clearLog;
+
+// Cihazdaki App Store oturumuyla (itunesstored; hesap anahtarı ve çerezlerle) bir istek gönderir.
+// Cevap işlenmeden verilir. completion ana thread'de.
++ (void)sendStoreRequest:(NSString *)name
+                     URL:(NSURL *)url
+                  method:(NSString *)method
+                 headers:(NSDictionary<NSString *, NSString *> *)headers
+                    body:(NSData *)body
+              completion:(void (^)(NSInteger status, NSData *data, NSString *problem))completion;
+
 // Günlüğe bir satır yazar (diğer sınıflar da kullanır: kurulum isteği, IPA indirme).
 + (void)log:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
+
+// Sürüm, sadece yeni bir iOS'un App Store'u gibi istenen listede mi geldi (bu cihazın iOS'u için listelenmiyor)?
++ (BOOL)isNewerOSOnlyVersion:(long long)versionId appId:(long long)appId;
+
 
 @end
 

@@ -15,6 +15,9 @@ void BSLoadRemoteIcon(NSString *urlString, void (^completion)(UIImage *image));
 // Cihazda kurulu uygulamanın simgesi (kurulu değilse nil)
 UIImage *BSInstalledAppIcon(NSString *bundleId);
 
+// Apple simge adresini istenen piksel boyutuna çevirir (ör. 512). Apple adresi değilse aynen döner.
+NSString *BSArtworkURLWithSize(NSString *urlString, NSInteger pixels);
+
 // Simge henüz yokken gösterilen boş simge
 UIImage *BSPlaceholderIcon(void);
 

@@ -16,6 +16,7 @@ enum {
 	BSArchARM64   = 1 << 2,
 	BSArchARM64e  = 1 << 3,
 	BSArchOther   = 1 << 4,
+	BSArchARMv6   = 1 << 5,   // 2010 öncesi (iPhone 3G dönemi) 32-bit uygulamalar
 };
 
 typedef struct {
@@ -28,5 +29,8 @@ BSMachOInfo BSMachOInspect(BSMachOReadFunc read, void *context);
 
 // Normal bir dosyayı inceler
 BSMachOInfo BSMachOInspectFile(const char *path);
+
+// 32-bit ARM mimarilerinin hepsi
+#define BSArch32BitMask (BSArchARMv6 | BSArchARMv7 | BSArchARMv7s)
 
 #endif /* BSMACHO_H */
