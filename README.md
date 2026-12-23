@@ -11,15 +11,15 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
 
 <p align="center">
   <img src="screenshots/home.png" width="420" alt="Ana ekran / Home">
-  <img src="screenshots/version-options.png" width="420" alt="Sürüm seçenekleri / Version options">
+  <img src="screenshots/app-page.png" width="420" alt="Uygulama sayfası / App page">
 </p>
 <p align="center">
-  <img src="screenshots/actions.png" width="420" alt="Uygulama menüsü / App actions">
-  <img src="screenshots/purchased.png" width="420" alt="Satın Alınanlar / Purchased Apps">
+  <img src="screenshots/version-list.png" width="420" alt="Sürüm listesi / Version list">
+  <img src="screenshots/reviews.png" width="420" alt="Değerlendirmeler ve yorumlar / Ratings & reviews">
 </p>
 <p align="center">
-  <img src="screenshots/library.png" width="420" alt="IPA Kütüphanesi / IPA Library">
-  <img src="screenshots/ipa-details.png" width="420" alt="IPA ayrıntıları / IPA details">
+  <img src="screenshots/updates.png" width="420" alt="Güncellemeler / Updates">
+  <img src="screenshots/settings.png" width="420" alt="Ayarlar / Settings">
 </p>
 
 ## 1.5'te yeni
