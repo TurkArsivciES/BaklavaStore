@@ -47,6 +47,7 @@
 		<key>CFBundleLocalizations</key>
 		<array>
 			<string>en</string>
+			<string>id</string>
 			<string>tr</string>
 		</array>
 		<key>CFBundleName</key>
@@ -103,9 +104,9 @@
 		</array>
 	</dict>
 	<key>NXBundleShortVersion</key>
-	<string>1.4.1</string>
+	<string>1.5</string>
 	<key>NXBundleVersion</key>
-	<string>1.4.1</string>
+	<string>1.5</string>
 	<key>NXClangFlags</key>
 	<array>
 		<string>-target</string>
@@ -128,7 +129,9 @@
 	<key>NXLinkFrameworksAutomatically</key>
 	<true/>
 	<key>NXLinkerFlags</key>
-	<array/>
+	<array>
+		<string>-headerpad_max_install_names</string>
+	</array>
 	<key>NXOrganizationPrefix</key>
 	<string>com.baklavastore</string>
 	<key>NXOutputPath</key>
