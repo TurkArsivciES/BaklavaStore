@@ -14,6 +14,7 @@
 #import "BSReviews.h"
 #import "BSReviewsViewController.h"
 #import "BSWriteReviewViewController.h"
+#import "BSScreenshotStrip.h"
 
 typedef NS_ENUM(NSInteger, BSPageRow) {
 	BSPageRowInstalledVersion, BSPageRowStoreVersion, BSPageRowAllVersions,
@@ -23,6 +24,7 @@ typedef NS_ENUM(NSInteger, BSPageRow) {
 	BSPageRowSeller, BSPageRowGenre, BSPageRowAge, BSPageRowMinOS, BSPageRowPrice, BSPageRowBundleId, BSPageRowAppId,
 	BSPageRowHistoryAll,
 	BSPageRowRatings, BSPageRowWriteReview,
+	BSPageRowScreenshots, BSPageRowDescription, BSPageRowLanguages, BSPageRowDevices,
 	BSPageRowHistoryBase = 1000,   // + sıra: App Store sürüm geçmişindeki öğe
 };
 
@@ -34,6 +36,10 @@ static const NSUInteger kBSInlineHistory = 3;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, copy) NSString *loadError;
 @property (nonatomic, assign) BOOL notesExpanded;
+@property (nonatomic, assign) BOOL descriptionExpanded;
+@property (nonatomic, assign) BOOL languagesExpanded;
+@property (nonatomic, assign) BOOL devicesExpanded;
+@property (nonatomic, strong) BSScreenshotStrip *screenshotStrip;
 @property (nonatomic, copy) NSArray<NSDictionary *> *storeHistory;   // App Store sürüm geçmişi (sürüm, tarih, not)
 @property (nonatomic, assign) BOOL historyRequested;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *expandedHistory;
@@ -365,6 +371,13 @@ static const NSUInteger kBSInlineHistory = 3;
 	[sections addObject:@{@"title": BSL(@"Versions"), @"rows": versions,
 	                      @"footer": self.loadError ?: BSL(@"The version list, compatibility and code signature of each version come from Apple.")}];
 
+	// App Store'daki görseller ve açıklama
+	if ([self.app[@"screenshots"] count] || [self.app[@"ipadScreenshots"] count])
+		[sections addObject:@{@"title": BSL(@"Preview"), @"rows": @[@(BSPageRowScreenshots)],
+		                      @"footer": BSL(@"Screenshots of the current version on the App Store. Older versions may look different.")}];
+	if ([self.app[@"appDescription"] length])
+		[sections addObject:@{@"title": BSL(@"Description"), @"rows": @[@(BSPageRowDescription)]}];
+
 	NSMutableArray *actions = [NSMutableArray array];
 	if (installed) [actions addObjectsFromArray:@[@(BSPageRowBackup), @(BSPageRowBackups), @(BSPageRowExport)]];
 	[actions addObject:@(BSPageRowFavorite)];
@@ -392,6 +405,8 @@ static const NSUInteger kBSInlineHistory = 3;
 	if (self.app[@"genre"]) [info addObject:@(BSPageRowGenre)];
 	if (self.app[@"ageRating"]) [info addObject:@(BSPageRowAge)];
 	if (self.app[@"minOS"]) [info addObject:@(BSPageRowMinOS)];
+	if ([self.app[@"devices"] count]) [info addObject:@(BSPageRowDevices)];
+	if ([self.app[@"languages"] count]) [info addObject:@(BSPageRowLanguages)];
 	if (self.appId > 0) [info addObject:@(BSPageRowPrice)];
 	[info addObject:@(BSPageRowBundleId)];
 	if (self.appId > 0) [info addObject:@(BSPageRowAppId)];
@@ -411,6 +426,49 @@ static const NSUInteger kBSInlineHistory = 3;
 	NSDate *date = iso ? [[NSISO8601DateFormatter new] dateFromString:iso] : nil;
 	if (!date) return nil;
 	return BSDateText(date);
+}
+
+#pragma mark - Diller ve cihazlar
+
+// "EN" → "İngilizce" (BaklavaStore'un dilinde); o dil en başta
+- (NSArray<NSString *> *)languageNames
+{
+	NSString *preferred = [BSLocalization currentLanguage].lowercaseString;
+	NSLocale *locale = [NSLocale localeWithLocaleIdentifier:preferred];
+	NSMutableArray *first = [NSMutableArray array], *rest = [NSMutableArray array];
+	for (NSString *code in self.app[@"languages"]) {
+		NSString *lower = code.lowercaseString;
+		NSString *name = [locale localizedStringForLanguageCode:lower] ?: code;
+		name = [name stringByReplacingCharactersInRange:NSMakeRange(0, MIN((NSUInteger)1, name.length)) withString:[[name substringToIndex:MIN((NSUInteger)1, name.length)] uppercaseStringWithLocale:locale]];
+		if ([lower isEqualToString:preferred]) [first addObject:name]; else [rest addObject:name];
+	}
+	[rest sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+	return [first arrayByAddingObjectsFromArray:rest];
+}
+
+// Apple'ın model listesinden aileler: iPhone, iPad, iPod touch, Mac, Apple Watch, Apple TV, Apple Vision
+- (NSArray<NSString *> *)deviceFamilies
+{
+	NSArray *families = @[@[@"iPhone", @"iPhone"], @[@"iPad", @"iPad"], @[@"iPod", @"iPod touch"], @[@"Mac", BSL(@"Mac (Apple silicon)")],
+	                      @[@"Watch", @"Apple Watch"], @[@"AppleTV", @"Apple TV"], @[@"Reality", @"Apple Vision"], @[@"Vision", @"Apple Vision"]];
+	NSMutableArray *found = [NSMutableArray array];
+	for (NSArray *f in families) {
+		for (NSString *d in self.app[@"devices"]) {
+			if ([d hasPrefix:f[0]] && ![found containsObject:f[1]]) { [found addObject:f[1]]; break; }
+		}
+	}
+	return found;
+}
+
+// "iPadAir2Cellular-iPadAir2Cellular" → "iPadAir2Cellular"
+- (NSArray<NSString *> *)deviceModels
+{
+	NSMutableArray *models = [NSMutableArray array];
+	for (NSString *d in self.app[@"devices"]) {
+		NSString *name = [d componentsSeparatedByString:@"-"].firstObject;
+		if (name.length && ![models containsObject:name]) [models addObject:name];
+	}
+	return models;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -438,7 +496,69 @@ static const NSUInteger kBSInlineHistory = 3;
 		cell.contentConfiguration = content;
 		return cell;
 	}
+	if (raw == BSPageRowScreenshots) {
+		UITableViewCell *strip = [tableView dequeueReusableCellWithIdentifier:@"Screenshots"];
+		if (!strip) {
+			strip = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"Screenshots"];
+			strip.selectionStyle = UITableViewCellSelectionStyleNone;
+			if (!self.screenshotStrip) {
+				self.screenshotStrip = [BSScreenshotStrip new];
+				__weak typeof(self) weakSelf = self;
+				self.screenshotStrip.onTap = ^(NSArray<NSString *> *urls, NSUInteger index) {
+					[weakSelf presentViewController:[[BSScreenshotViewer alloc] initWithURLs:urls index:index] animated:YES completion:nil];
+				};
+			}
+			BSScreenshotStrip *v = self.screenshotStrip;
+			[v removeFromSuperview];
+			v.translatesAutoresizingMaskIntoConstraints = NO;
+			[strip.contentView addSubview:v];
+			[NSLayoutConstraint activateConstraints:@[
+				[v.topAnchor constraintEqualToAnchor:strip.contentView.topAnchor constant:12],
+				[v.bottomAnchor constraintEqualToAnchor:strip.contentView.bottomAnchor constant:-12],
+				[v.leadingAnchor constraintEqualToAnchor:strip.contentView.leadingAnchor],
+				[v.trailingAnchor constraintEqualToAnchor:strip.contentView.trailingAnchor],
+			]];
+		}
+		[self.screenshotStrip setPhoneURLs:self.app[@"screenshots"] padURLs:self.app[@"ipadScreenshots"]];
+		return strip;
+	}
 	switch ((BSPageRow)raw) {
+		case BSPageRowDescription:
+			content = [UIListContentConfiguration subtitleCellConfiguration];
+			content.text = nil;
+			content.secondaryText = self.app[@"appDescription"];
+			content.secondaryTextProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+			content.secondaryTextProperties.color = [UIColor labelColor];
+			content.secondaryTextProperties.numberOfLines = self.descriptionExpanded ? 0 : 6;
+			cell.selectionStyle = self.descriptionExpanded ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+			break;
+		case BSPageRowLanguages: {
+			NSArray *names = [self languageNames];
+			content = [UIListContentConfiguration subtitleCellConfiguration];
+			content.text = BSLF(@"Languages (%lu)", (unsigned long)names.count);
+			if (self.languagesExpanded || names.count <= 3) content.secondaryText = [names componentsJoinedByString:@", "];
+			else content.secondaryText = BSLF(@"%@ and %lu more", [[names subarrayWithRange:NSMakeRange(0, 3)] componentsJoinedByString:@", "], (unsigned long)(names.count - 3));
+			content.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+			content.secondaryTextProperties.numberOfLines = 0;
+			content.image = [UIImage systemImageNamed:@"globe"];
+			cell.selectionStyle = names.count > 3 ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+			break;
+		}
+		case BSPageRowDevices: {
+			NSArray *families = [self deviceFamilies];
+			NSArray *models = [self deviceModels];
+			content = [UIListContentConfiguration subtitleCellConfiguration];
+			content.text = BSL(@"Supported devices");
+			NSString *summary = families.count ? [families componentsJoinedByString:@" · "] : BSL(@"Unknown");
+			content.secondaryText = self.devicesExpanded
+				? [NSString stringWithFormat:@"%@\n\n%@", summary, [models componentsJoinedByString:@", "]]
+				: BSLF(@"%@ · %lu models", summary, (unsigned long)models.count);
+			content.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+			content.secondaryTextProperties.numberOfLines = 0;
+			content.image = [UIImage systemImageNamed:@"ipad.and.iphone"];
+			break;
+		}
+		case BSPageRowScreenshots: break;   // yukarıda ayrı hücre
 		case BSPageRowInstalledVersion:
 			content.text = BSL(@"Installed version");
 			content.secondaryText = [BSBackup installedVersionForBundleId:bundleId] ?: BSL(@"Unknown");
@@ -594,6 +714,20 @@ static const NSUInteger kBSInlineHistory = 3;
 		case BSPageRowClearData: [host confirmClearDataForApp:app]; break;
 		case BSPageRowDeleteIPAs: [host confirmDeleteCachedIPAsForApp:app count:[BSAppManager cachedIPACountForBundleId:self.bundleId]]; break;
 		case BSPageRowUninstall: [host confirmUninstallApp:app]; break;
+		case BSPageRowDescription:
+			if (!self.descriptionExpanded) {
+				self.descriptionExpanded = YES;
+				[tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+			}
+			break;
+		case BSPageRowLanguages:
+			self.languagesExpanded = !self.languagesExpanded;
+			[tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+			break;
+		case BSPageRowDevices:
+			self.devicesExpanded = !self.devicesExpanded;
+			[tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+			break;
 		case BSPageRowNotes:
 			if (!self.notesExpanded) {
 				self.notesExpanded = YES;

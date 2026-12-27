@@ -3,7 +3,7 @@
 #import "BSMachO.h"
 #import "BSLocalization.h"
 
-static const NSInteger kBSCacheFormat = 2;   // 2: versionIds eklendi
+static const NSInteger kBSCacheFormat = 3;   // 2: versionIds, 3: binaryMinimumOS
 
 #pragma mark - Okuma yardımcıları (IPA içi)
 
@@ -117,6 +117,7 @@ static NSString *BSDateString(id v)
 	if (self.version) d[@"version"] = self.version;
 	if (self.build) d[@"build"] = self.build;
 	if (self.minimumOS) d[@"minimumOS"] = self.minimumOS;
+	if (self.binaryMinimumOS) d[@"binaryMinimumOS"] = self.binaryMinimumOS;
 	d[@"architectures"] = @(self.architectures);
 	d[@"encryption"] = @(self.encryption);
 	d[@"hasStoreMetadata"] = @(self.hasStoreMetadata);
@@ -141,6 +142,7 @@ static NSString *BSDateString(id v)
 	self.version = BSString(d[@"version"]);
 	self.build = BSString(d[@"build"]);
 	self.minimumOS = BSString(d[@"minimumOS"]);
+	self.binaryMinimumOS = BSString(d[@"binaryMinimumOS"]);
 	self.architectures = (uint32_t)[d[@"architectures"] unsignedIntValue];
 	self.encryption = (BSEncryptionState)[d[@"encryption"] integerValue];
 	self.hasStoreMetadata = [d[@"hasStoreMetadata"] boolValue];
@@ -276,6 +278,7 @@ static NSString *BSDateString(id v)
 		if (m.valid) {
 			info.architectures = m.archs;
 			info.encryption = m.encrypted < 0 ? BSEncryptionUnknown : (m.encrypted ? BSEncryptionFairPlay : BSEncryptionNone);
+			if (m.minOS) { char v[16]; BSMachOVersionString(m.minOS, v, sizeof(v)); info.binaryMinimumOS = @(v); }
 		}
 	}
 

@@ -18,6 +18,10 @@
 // En yeni satın alınan üstte. Hata olursa apps nil ve errorMessage dolu gelir.
 + (void)loadPurchasedApps:(void (^)(NSArray<NSDictionary *> *apps, NSString *errorMessage))completion;
 
+// En son başarılı yüklemedeki App ID'ler (hızlı, senkron kontrol için).
+// Henüz hiç yüklenmediyse nil döner (o zaman "satın alınanlarda var mı" bilinmiyor demektir).
++ (NSSet<NSNumber *> *)cachedAppIds;
+
 @end
 
 #endif /* BSPURCHASES_H */

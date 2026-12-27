@@ -94,6 +94,9 @@
 // Sürüm, sadece yeni bir iOS'un App Store'u gibi istenen listede mi geldi (bu cihazın iOS'u için listelenmiyor)?
 + (BOOL)isNewerOSOnlyVersion:(long long)versionId appId:(long long)appId;
 
+// Cihazın iTunes isteklerinde kullandığı GUID (oturum kimliği).
++ (NSString *)deviceGUID;
+
 
 @end
 

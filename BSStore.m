@@ -45,6 +45,18 @@ static NSDictionary *BSAppFromResult(NSDictionary *r)
 	if ([r[@"trackViewUrl"] isKindOfClass:[NSString class]]) app[@"storeURL"] = r[@"trackViewUrl"];
 	if ([r[@"artworkUrl512"] isKindOfClass:[NSString class]]) app[@"artworkURL512"] = r[@"artworkUrl512"];
 	if (app[@"artworkURL"]) app[@"artworkURL512"] = BSArtworkURLWithSize(app[@"artworkURL512"] ?: app[@"artworkURL"], 512);
+	// Ekran görüntüleri, diller, desteklenen cihazlar ve açıklama (uygulama sayfası)
+	NSArray *(^strings)(id) = ^NSArray *(id value) {
+		if (![value isKindOfClass:[NSArray class]]) return nil;
+		NSMutableArray *out = [NSMutableArray array];
+		for (id v in value) if ([v isKindOfClass:[NSString class]] && [v length]) [out addObject:v];
+		return out.count ? out : nil;
+	};
+	if (strings(r[@"screenshotUrls"])) app[@"screenshots"] = strings(r[@"screenshotUrls"]);
+	if (strings(r[@"ipadScreenshotUrls"])) app[@"ipadScreenshots"] = strings(r[@"ipadScreenshotUrls"]);
+	if (strings(r[@"languageCodesISO2A"])) app[@"languages"] = strings(r[@"languageCodesISO2A"]);
+	if (strings(r[@"supportedDevices"])) app[@"devices"] = strings(r[@"supportedDevices"]);
+	if ([r[@"description"] isKindOfClass:[NSString class]] && [r[@"description"] length]) app[@"appDescription"] = r[@"description"];
 	// Bilgiler (iTunes arama servisinin cevabı aynen): yenilikler notu ve tarihi Güncellemeler'de de gösterilir.
 	return app;
 }

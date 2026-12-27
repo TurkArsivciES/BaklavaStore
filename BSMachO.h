@@ -23,7 +23,11 @@ typedef struct {
 	uint32_t archs;       // BSArch* bayrakları
 	int encrypted;        // 1 = şifreli, 0 = şifresiz, -1 = anlaşılamadı
 	int valid;            // Mach-O olarak tanındı mı
+	uint32_t minOS;       // derlendiği en düşük iOS (LC_BUILD_VERSION / LC_VERSION_MIN_IPHONEOS), 0xXXXXYYZZ; 0 = yok
 } BSMachOInfo;
+
+// 0xXXXXYYZZ → "18.0" / "16.4.1" (buf en az 16 bayt)
+void BSMachOVersionString(uint32_t v, char *buf, size_t len);
 
 BSMachOInfo BSMachOInspect(BSMachOReadFunc read, void *context);
 

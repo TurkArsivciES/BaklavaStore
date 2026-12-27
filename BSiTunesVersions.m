@@ -368,6 +368,12 @@ static NSString *BSValidGUID(id value)
 	return digits.length ? text : nil;
 }
 
++ (NSString *)deviceGUID
+{
+	NSString *source = nil;
+	return [self deviceGUID:&source];
+}
+
 + (NSString *)deviceGUID:(NSString **)source
 {
 	// 1) App Store servisinin (appstored) ayar dosyası: ArcadeDeviceGUID = cihazın UDID'si
@@ -1022,6 +1028,73 @@ static const uint64_t kBSExecutablePrefix = 65536;
 	return @{@"cd": cd, @"entry": [NSValue valueWithBytes:&entry objCType:@encode(BSRZEntry)], @"plist": plist, @"total": @(total)};
 }
 
+// Sürüm bilgisi şeması: yeni alanlar eklenince artırılır; eski önbellek kayıtları
+// isInfoComplete'te eksik sayılıp bir kez daha okunur.
+static const NSInteger kBSInfoSchema = 2;
+
+// IPA'nın Info.plist'inden gösterilebilecek ek ayrıntılar (hepsi isteğe bağlı; yoksa eklenmez).
+static NSDictionary *BSAppDetailFields(NSDictionary *plist)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	d[@"schema"] = @(kBSInfoSchema);
+	NSString *(^str)(id) = ^NSString *(id v){ return ([v isKindOfClass:[NSString class]] && [v length]) ? v : nil; };
+	NSArray *(^strings)(id) = ^NSArray *(id v){
+		if (![v isKindOfClass:[NSArray class]]) return nil;
+		NSMutableArray *o = [NSMutableArray array];
+		for (id x in v) if ([x isKindOfClass:[NSString class]] && [x length] && ![o containsObject:x]) [o addObject:x];
+		return o.count ? o : nil;
+	};
+
+	if (str(plist[@"CFBundleDisplayName"])) d[@"displayName"] = str(plist[@"CFBundleDisplayName"]);
+	if (str(plist[@"CFBundleExecutable"])) d[@"executable"] = str(plist[@"CFBundleExecutable"]);
+	if (str(plist[@"CFBundleIdentifier"])) d[@"bundleId"] = str(plist[@"CFBundleIdentifier"]);
+	if (str(plist[@"CFBundleDevelopmentRegion"])) d[@"region"] = str(plist[@"CFBundleDevelopmentRegion"]);
+	if (str(plist[@"DTPlatformVersion"])) d[@"platformVersion"] = str(plist[@"DTPlatformVersion"]);
+	if (str(plist[@"DTPlatformBuild"])) d[@"platformBuild"] = str(plist[@"DTPlatformBuild"]);
+	if (str(plist[@"DTCompiler"])) d[@"compiler"] = str(plist[@"DTCompiler"]);
+
+	NSString *cat = str(plist[@"LSApplicationCategoryType"]);
+	if (cat) d[@"category"] = [cat hasPrefix:@"public.app-category."] ? [cat substringFromIndex:19] : cat;
+
+	// Yönelimler
+	NSMutableArray *o = [NSMutableArray array];
+	for (NSString *v in (strings(plist[@"UISupportedInterfaceOrientations"]) ?: @[])) {
+		if ([v containsString:@"Portrait"] && ![o containsObject:@"portrait"]) [o addObject:@"portrait"];
+		else if ([v containsString:@"Landscape"] && ![o containsObject:@"landscape"]) [o addObject:@"landscape"];
+	}
+	if (o.count) d[@"orientations"] = o;
+
+	if (strings(plist[@"UIBackgroundModes"])) d[@"backgroundModes"] = strings(plist[@"UIBackgroundModes"]);
+	if (strings(plist[@"LSApplicationQueriesSchemes"])) d[@"queriedSchemes"] = strings(plist[@"LSApplicationQueriesSchemes"]);
+	if (strings(plist[@"UIAppFonts"])) d[@"fonts"] = strings(plist[@"UIAppFonts"]);
+
+	// Gizlilik izinleri: NS...UsageDescription anahtarları
+	NSMutableArray *privacy = [NSMutableArray array];
+	for (NSString *key in plist) {
+		if ([key hasPrefix:@"NS"] && [key hasSuffix:@"UsageDescription"] && key.length > 18) {
+			NSString *name = [key substringWithRange:NSMakeRange(2, key.length - 18)];
+			if (name.length && ![privacy containsObject:name]) [privacy addObject:name];
+		}
+	}
+	if (privacy.count) { [privacy sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)]; d[@"privacy"] = privacy; }
+
+	// Kaydettiği URL şemaları
+	NSMutableArray *schemes = [NSMutableArray array];
+	for (NSDictionary *t in ([plist[@"CFBundleURLTypes"] isKindOfClass:[NSArray class]] ? plist[@"CFBundleURLTypes"] : @[])) {
+		for (id v in ([t isKindOfClass:[NSDictionary class]] && [t[@"CFBundleURLSchemes"] isKindOfClass:[NSArray class]] ? t[@"CFBundleURLSchemes"] : @[]))
+			if ([v isKindOfClass:[NSString class]] && [v length] && ![schemes containsObject:v]) [schemes addObject:v];
+	}
+	if (schemes.count) d[@"urlSchemes"] = schemes;
+
+	id ats = plist[@"NSAppTransportSecurity"];
+	if ([ats isKindOfClass:[NSDictionary class]] && [ats[@"NSAllowsArbitraryLoads"] boolValue]) d[@"atsArbitrary"] = @YES;
+	if ([plist[@"UIFileSharingEnabled"] boolValue]) d[@"fileSharing"] = @YES;
+	if (plist[@"ITSAppUsesNonExemptEncryption"] && [plist[@"ITSAppUsesNonExemptEncryption"] respondsToSelector:@selector(boolValue)])
+		d[@"nonExemptEncryption"] = @([plist[@"ITSAppUsesNonExemptEncryption"] boolValue]);
+
+	return d;
+}
+
 + (NSDictionary *)readRemoteInfoPlist:(NSString *)url versionId:(long long)versionId problem:(NSString **)problem
 {
 	NSDictionary *package = [self readRemotePackage:url versionId:versionId problem:problem];
@@ -1050,6 +1123,7 @@ static const uint64_t kBSExecutablePrefix = 65536;
 	info[@"dateSource"] = @"infoplist";
 	// Uyumluluk: minimum iOS, cihaz ailesi ve 32/64-bit
 	[info addEntriesFromDictionary:[BSCompat fieldsFromInfoPlist:plist]];
+	[info addEntriesFromDictionary:BSAppDetailFields(plist)];
 	NSDictionary *executable = [self readRemoteExecutableHeader:url cd:cd plistEntry:entry plist:plist total:total versionId:versionId];
 	if (executable.count) [info addEntriesFromDictionary:executable];
 	NSArray *languages = BSBundleLanguages(cd, entry);
@@ -1314,6 +1388,7 @@ static BOOL BSIsTemporaryProblem(NSString *problem)
 	info[@"dateSource"] = @"infoplist";
 	if (!info[@"version"]) return;
 	[info addEntriesFromDictionary:[BSCompat fieldsFromInfoPlist:plist]];
+	[info addEntriesFromDictionary:BSAppDetailFields(plist)];
 	NSData *exeName = BSExecutableEntryName(cd, entry, plist);
 	BSZipArchive *zip = exeName ? BSZipOpen(path.fileSystemRepresentation) : NULL;
 	if (zip) {
@@ -1546,6 +1621,8 @@ static NSString *const kBSAutoSignatureKey = @"BSAutoSignatureCheck";
 + (BOOL)isInfoComplete:(NSDictionary *)info
 {
 	if (![info[@"dateSource"] isEqual:@"infoplist"] || !info[@"released"] || !info[@"compatChecked"]) return NO;
+	// Eski şemalı kayıtlar (yeni alanlar yok) bir kez daha okunur.
+	if ([info[@"schema"] integerValue] < kBSInfoSchema) return NO;
 	// Otomatik imza kontrolü açıksa imzası hiç denenmemiş kayıtlar bir kez daha sorulur.
 	if ([self autoSignatureCheck] && ![info[@"sigChecked"] boolValue] && ![info[@"sigTried"] boolValue]) return NO;
 	return YES;

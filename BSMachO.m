@@ -26,7 +26,7 @@ static uint32_t bsm_arch_flag(uint32_t cputype, uint32_t subtype)
 }
 
 // Tek mimarili Mach-O: 1 = şifreli, 0 = şifresiz, -1 = okunamadı. Mimariyi *arch'a yazar.
-static int bsm_slice(BSMachOReadFunc read, void *ctx, uint64_t offset, uint32_t *arch)
+static int bsm_slice(BSMachOReadFunc read, void *ctx, uint64_t offset, uint32_t *arch, uint32_t *minOS)
 {
 	uint8_t header[32];
 	if (read(ctx, offset, header, 28) != 28) return -1;
@@ -51,6 +51,10 @@ static int bsm_slice(BSMachOReadFunc read, void *ctx, uint64_t offset, uint32_t 
 		if (cmdsize < 8 || pos + cmdsize > sizeofcmds) break;
 		// LC_ENCRYPTION_INFO (0x21) / LC_ENCRYPTION_INFO_64 (0x2C): cryptid 16. baytta
 		if ((cmd == 0x21 || cmd == 0x2C) && cmdsize >= 20 && bsm_le32(cmds + pos + 16) != 0) result = 1;
+		// LC_BUILD_VERSION (0x32): platform 8., minos 12. baytta (2 = iOS, 7 = iOS simülatör, 6 = Mac Catalyst)
+		if (minOS && cmd == 0x32 && cmdsize >= 16 && (bsm_le32(cmds + pos + 8) == 2)) *minOS = bsm_le32(cmds + pos + 12);
+		// LC_VERSION_MIN_IPHONEOS (0x25): sürüm 8. baytta
+		if (minOS && cmd == 0x25 && cmdsize >= 12 && !*minOS) *minOS = bsm_le32(cmds + pos + 8);
 		pos += cmdsize;
 	}
 	free(cmds);
@@ -75,18 +79,22 @@ BSMachOInfo BSMachOInspect(BSMachOReadFunc read, void *ctx)
 			if (read(ctx, 8 + (uint64_t)i * archSize, a, archSize) != archSize) break;
 			info.archs |= bsm_arch_flag(bsm_be32(a), bsm_be32(a + 4));
 			uint64_t off = is64 ? bsm_be64(a + 8) : bsm_be32(a + 8);
-			int r = bsm_slice(read, ctx, off, NULL);
+			uint32_t sliceArch = bsm_arch_flag(bsm_be32(a), bsm_be32(a + 4)), sliceMin = 0;
+			int r = bsm_slice(read, ctx, off, NULL, &sliceMin);
+			// Cihaz 64-bit parçayı çalıştırır: onun değeri önceliklidir
+			if (sliceMin && (!info.minOS || (sliceArch & (BSArchARM64 | BSArchARM64e)))) info.minOS = sliceMin;
 			if (r == 1) info.encrypted = 1;
 			else if (r == 0 && info.encrypted != 1) info.encrypted = 0;
 		}
 	} else {
-		uint32_t arch = 0;
-		int r = bsm_slice(read, ctx, 0, &arch);
+		uint32_t arch = 0, minOS = 0;
+		int r = bsm_slice(read, ctx, 0, &arch, &minOS);
 		uint32_t le = bsm_le32(head);
 		if (le == 0xFEEDFACFu || le == 0xFEEDFACEu) {
 			info.valid = 1;
 			info.archs = arch;
 			info.encrypted = r;
+			info.minOS = minOS;
 		}
 	}
 	return info;
@@ -107,6 +115,13 @@ BSMachOInfo BSMachOInspectFile(const char *path)
 	info = BSMachOInspect(bsm_file_read, f);
 	fclose(f);
 	return info;
+}
+
+void BSMachOVersionString(uint32_t v, char *buf, size_t len)
+{
+	uint32_t major = v >> 16, minor = (v >> 8) & 0xFF, patch = v & 0xFF;
+	if (patch) snprintf(buf, len, "%u.%u.%u", major, minor, patch);
+	else snprintf(buf, len, "%u.%u", major, minor);
 }
 
 // --- C ÇEKİRDEK BİTİŞ ---

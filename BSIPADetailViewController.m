@@ -7,6 +7,9 @@
 #import "BSLocalization.h"
 #import "UIViewController+BSAlerts.h"
 #import "BSInstaller.h"
+#import "BSIPAEditor.h"
+#import "BSIPAEditViewController.h"
+#import "BSAppSync.h"
 
 // Tablodaki bir satır: bilgi satırı (title + value) ya da işlem satırı (action)
 @interface BSDetailRow : NSObject
@@ -32,6 +35,7 @@
 @property (nonatomic, strong) BSIPAInfo *info;
 @property (nonatomic, strong) NSArray<BSDetailSection *> *sections;
 @property (nonatomic) BOOL revealSecret;
+@property (nonatomic, copy) NSArray<NSString *> *edits;   // BaklavaStore'da düzenlendiyse değişiklikler
 @end
 
 @implementation BSIPADetailViewController
@@ -138,8 +142,13 @@
 
 	// İşlemler
 	BSDetailSection *actions = [self sectionWithTitle:nil];
+	self.edits = i.readable ? [BSIPAEditor editSummaryOfIPA:i.path] : nil;
 	if (i.readable && i.bundleId.length) {
-		[self add:actions action:BSL(@"Install this IPA (installd)") icon:@"arrow.down.app" destructive:NO handler:^(UIView *v) { [weakSelf confirmInstall]; }];
+		NSString *installTitle = self.edits.count ? BSL(@"Install this IPA (AppSync Unified)") : BSL(@"Install this IPA (installd)");
+		[self add:actions action:installTitle icon:@"arrow.down.app" destructive:NO handler:^(UIView *v) { [weakSelf confirmInstall]; }];
+	}
+	if (i.readable) {
+		[self add:actions action:BSL(@"Edit Info.plist (AppSync)") icon:@"slider.horizontal.3" destructive:NO handler:^(UIView *v) { [weakSelf editPlist]; }];
 	}
 	if (i.itemId > 0) {
 		[self add:actions action:BSL(@"Download this version from the App Store") icon:@"icloud.and.arrow.down" destructive:NO handler:^(UIView *v) { [weakSelf redownload]; }];
@@ -153,6 +162,20 @@
 	[self add:actions action:BSL(@"Delete") icon:@"trash" destructive:YES handler:^(UIView *v) { [weakSelf confirmDelete]; }];
 	[sections addObject:actions];
 
+	// BaklavaStore'da yapılan düzenlemeler
+	if (self.edits.count) {
+		BSDetailSection *edited = [self sectionWithTitle:BSL(@"Edited copy")];
+		for (NSString *line in self.edits) {
+			BSDetailRow *r = [BSDetailRow new];
+			r.title = line;
+			[edited.rows addObject:r];
+		}
+		edited.footer = BSL(@"This copy's Info.plist was changed in BaklavaStore, so its signature no longer matches: it can only be installed with AppSync Unified.");
+		NSString *warn = [BSIPAEditor binaryWarningForMinimum:i.binaryMinimumOS];
+		if (warn) edited.footer = [NSString stringWithFormat:@"%@\n\n%@", edited.footer, warn];
+		[sections addObject:edited];
+	}
+
 	// Uygulama
 	BSDetailSection *app = [self sectionWithTitle:BSL(@"App")];
 	[self add:app title:BSL(@"Name") value:i.name];
@@ -160,6 +183,7 @@
 	[self add:app title:BSL(@"Version") value:i.version];
 	[self add:app title:BSL(@"Build") value:i.build];
 	[self add:app title:BSL(@"Minimum iOS") value:i.minimumOS];
+	if (i.binaryMinimumOS && ![i.binaryMinimumOS isEqualToString:i.minimumOS ?: @""]) [self add:app title:BSL(@"Built for iOS") value:i.binaryMinimumOS];
 	NSString *arch = [i architectureDescription];
 	if (arch && [i contains32Bit]) arch = [arch stringByAppendingFormat:@" (%@)", BSL(@"includes 32-bit")];
 	[self add:app title:BSL(@"Architecture") value:arch];
@@ -169,6 +193,8 @@
 	[self add:app title:BSL(@"Encryption") value:enc];
 	if (i.encryption == BSEncryptionFairPlay) app.footer = BSL(@"Encrypted IPAs only work with the Apple ID that downloaded the app.");
 	if (!i.readable) app.footer = BSL(@"This file couldn't be read as an IPA.");
+	NSString *binaryWarning = [BSIPAEditor binaryWarningForMinimum:i.binaryMinimumOS];
+	if (binaryWarning) app.footer = app.footer ? [NSString stringWithFormat:@"%@\n\n%@", app.footer, binaryWarning] : binaryWarning;
 	if (app.rows.count) [sections addObject:app];
 
 	// App Store
@@ -254,6 +280,7 @@
 		content.secondaryText = (r.secret && !self.revealSecret) ? [self maskedValue:r.value] : r.value;
 		content.secondaryTextProperties.numberOfLines = 0;
 		content.prefersSideBySideTextAndSecondaryText = YES;
+		if (!r.value.length) content.textProperties.numberOfLines = 0;
 		cell.selectionStyle = r.secret ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
 	}
 	cell.contentConfiguration = content;
@@ -333,17 +360,35 @@
 	[self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)editPlist
+{
+	BSIPAEditViewController *editor = [[BSIPAEditViewController alloc] initWithIPAPath:self.info.path];
+	__weak typeof(self) weakSelf = self;
+	editor.onSaved = ^(NSString *newPath) {
+		BSIPAInfo *copy = [BSIPALibrary infoForPath:newPath];
+		if (copy) [weakSelf.navigationController pushViewController:[[BSIPADetailViewController alloc] initWithInfo:copy] animated:YES];
+	};
+	UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
+	nav.modalPresentationStyle = UIModalPresentationFormSheet;
+	[self presentViewController:nav animated:YES completion:nil];
+}
+
 - (void)confirmInstall
 {
 	BSIPAInfo *i = self.info;
+	if (self.edits.count && ![BSAppSync isUsable]) {
+		[self bs_showAlert:BSL(@"AppSync Unified is needed") message:BSLF(@"This edited copy can only be installed with AppSync Unified. On this device: %@.\n\n%@", [BSAppSync stateTitle], [BSAppSync stateDetail])];
+		return;
+	}
 	NSString *label = i.version ? [NSString stringWithFormat:@"%@ %@", i.name ?: i.bundleId, i.version] : (i.name ?: i.bundleId);
-	NSMutableString *msg = [BSLF(@"%@ will be installed directly with installd, without the App Store.", label) mutableCopy];
+	NSMutableString *msg = [(self.edits.count ? BSLF(@"%@ (edited copy) will be installed with AppSync Unified. If the app really needs a newer iOS, it may crash.", label)
+	                                         : BSLF(@"%@ will be installed directly with installd, without the App Store.", label)) mutableCopy];
 	if (!i.hasStoreMetadata) [msg appendFormat:@"\n\n%@", BSL(@"Warning: this IPA has no App Store license data (it wasn't downloaded with BaklavaStore). If it is encrypted, the app may not open.")];
 	[msg appendFormat:@"\n\n%@", BSL(@"If a newer version is installed, installd may refuse; delete the app first (back up its data before).")];
 	UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Install this IPA?") message:msg preferredStyle:UIAlertControllerStyleAlert];
 	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Install") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self bs_showProgress:BSL(@"Installing with installd…")];
+		[self bs_showProgress:self.edits.count ? BSL(@"Installing with AppSync Unified…") : BSL(@"Installing with installd…")];
 		[BSInstaller installIPAAtPath:i.path bundleId:i.bundleId status:nil completion:^(NSString *errorMessage) {
 			[self bs_hideProgressThen:^{
 				if (errorMessage) [self bs_showAlert:BSL(@"Installation failed") message:errorMessage];

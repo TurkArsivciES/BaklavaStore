@@ -3,6 +3,7 @@
 #import <dlfcn.h>
 
 static NSString *const kBSStoreUserDB = @"/var/mobile/Library/Caches/com.apple.appstored/storeUser.db";
+static NSSet *gCachedAppIds;   // en son başarılı yüklemedeki App ID'ler (senkron kontrol)
 
 #pragma mark - SQLite (çalışma anında yüklenir, ek link ayarı gerekmez)
 
@@ -188,8 +189,18 @@ static NSString *BSString(id value)
 				[[NSFileManager defaultManager] removeItemAtPath:copy.stringByDeletingLastPathComponent error:nil];
 			}
 		}
+		if (apps) {
+			NSMutableSet *ids = [NSMutableSet set];
+			for (NSDictionary *app in apps) if (app[@"appId"]) [ids addObject:app[@"appId"]];
+			@synchronized (self) { gCachedAppIds = [ids copy]; }
+		}
 		dispatch_async(dispatch_get_main_queue(), ^{ completion(apps, errorMessage); });
 	});
+}
+
++ (NSSet<NSNumber *> *)cachedAppIds
+{
+	@synchronized (self) { return gCachedAppIds; }
 }
 
 @end

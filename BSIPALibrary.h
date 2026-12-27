@@ -23,6 +23,7 @@
 @property (nonatomic, copy) NSString *version;
 @property (nonatomic, copy) NSString *build;
 @property (nonatomic, copy) NSString *minimumOS;
+@property (nonatomic, copy) NSString *binaryMinimumOS;  // asıl dosyanın derlendiği en düşük iOS (Info.plist'ten bağımsız)
 @property (nonatomic) uint32_t architectures;     // BSArch* bayrakları (BSMachO.h)
 @property (nonatomic) BSEncryptionState encryption;
 

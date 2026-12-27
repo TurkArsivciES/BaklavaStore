@@ -3,6 +3,8 @@
 #import "BSMachO.h"
 #import "BSLocalization.h"
 #import "BSAppStoreHistory.h"
+#import "BSBackup.h"
+#import "BSPurchases.h"
 #import <UIKit/UIKit.h>
 
 typedef NS_ENUM(NSInteger, BSDetailSection) {
@@ -12,10 +14,20 @@ typedef NS_ENUM(NSInteger, BSDetailSection) {
 	BSDetailSectionCompat,
 	BSDetailSectionSignature,
 	BSDetailSectionBuild,
+	BSDetailSectionAccess,
 	BSDetailSectionLanguages,
 	BSDetailSectionActions,
 	BSDetailSectionCount
 };
+
+// Bir diziyi kısaltarak birleştirir: en çok max öğe, sonra "ve N tane daha".
+static NSString *BSJoinCapped(NSArray *items, NSUInteger max)
+{
+	if (!items.count) return nil;
+	if (items.count <= max) return [items componentsJoinedByString:@"\n"];
+	NSArray *head = [items subarrayWithRange:NSMakeRange(0, max)];
+	return [NSString stringWithFormat:@"%@\n+ %lu %@", [head componentsJoinedByString:@"\n"], (unsigned long)(items.count - max), BSL(@"more")];
+}
 
 @interface BSVersionDetailViewController ()
 @property (nonatomic, copy) NSDictionary *version;
@@ -98,6 +110,19 @@ static NSString *BSText(id value) { return value ? [NSString stringWithFormat:@"
 	return name ? [NSString stringWithFormat:@"%@ (%@)", name, key] : key;
 }
 
+// Bu cihazın kesinlikle sağlamadığı bir özellik mi? Sadece emin olduklarımızı işaretleriz;
+// bilemediklerimizi işaretlemeyiz (yanlış güven vermemek için).
+- (BOOL)deviceLacksCapability:(NSString *)key
+{
+	NSString *k = key.lowercaseString;
+	BOOL isPad = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
+	// iPad'de hücresel sesli arama / SMS yok
+	if ([k isEqualToString:@"telephony"] || [k isEqualToString:@"sms"]) return isPad;
+	// Not: armv6/armv7/armv7s yeteneği modern cihazlarda karşılanmış sayılır; 32-bit-only
+	// durumunu zaten Mimari satırı doğru yakalıyor, o yüzden burada işaretlemiyoruz.
+	return NO;   // diğerlerini güvenilir şekilde bilemeyiz
+}
+
 - (NSString *)languageName:(NSString *)code
 {
 	NSLocale *locale = [NSLocale localeWithLocaleIdentifier:[BSLocalization currentLanguage]];
@@ -158,6 +183,7 @@ static NSDictionary *BSRow(NSString *title, NSString *value)
 	// Sürüm
 	NSMutableArray *version = sections[BSDetailSectionVersion];
 	[version addObject:BSRow(BSL(@"Version"), name)];
+	if (BSText(info[@"displayName"])) [version addObject:BSRow(BSL(@"Display name"), BSText(info[@"displayName"]))];
 	[version addObject:BSRow(BSL(@"Build"), BSText(info[@"build"]))];
 	NSDate *date = [info[@"released"] isKindOfClass:[NSDate class]] ? info[@"released"] : ([info[@"uploaded"] isKindOfClass:[NSDate class]] ? info[@"uploaded"] : nil);
 	NSString *dateText = date ? BSDateTimeText(date) : nil;
@@ -166,17 +192,59 @@ static NSDictionary *BSRow(NSString *title, NSString *value)
 	long long size = [info[@"size"] longLongValue];
 	[version addObject:BSRow(BSL(@"Size"), size > 0 ? [NSByteCountFormatter stringFromByteCount:size countStyle:NSByteCountFormatterCountStyleFile] : nil)];
 	[version addObject:BSRow(BSL(@"Version ID"), BSText(self.version[@"external_identifier"]))];
+	long long appIdNum = [self.appInfo[@"appId"] respondsToSelector:@selector(longLongValue)] ? [self.appInfo[@"appId"] longLongValue] : 0;
+	if (appIdNum > 0) [version addObject:BSRow(BSL(@"App ID"), [NSString stringWithFormat:@"%lld", appIdNum])];
+	NSString *bundleId = BSText(self.appInfo[@"bundleId"]) ?: BSText(info[@"bundleId"]);
+	if (bundleId.length) [version addObject:BSRow(@"Bundle ID", bundleId)];
+
+	// Kurulu sürüm ve sahiplik durumu (sürüm düşürürken nerede olduğunu gösterir)
+	if (bundleId.length && [BSBackup isInstalled:bundleId]) {
+		NSString *installed = [BSBackup installedVersionForBundleId:bundleId];
+		NSString *state;
+		if (installed.length && name.length) {
+			NSComparisonResult cmp = [name compare:installed options:NSNumericSearch];
+			state = cmp == NSOrderedSame ? BSLF(@"%@ · this version is installed", installed)
+			      : cmp == NSOrderedAscending ? BSLF(@"%@ installed (newer) — choosing this is a downgrade", installed)
+			      : BSLF(@"%@ installed (older) — choosing this is an upgrade", installed);
+		} else {
+			state = installed.length ? installed : BSL(@"installed");
+		}
+		[version addObject:BSRow(BSL(@"Installed version"), state)];
+	}
+	NSSet *owned = [BSPurchases cachedAppIds];
+	if (owned && appIdNum > 0)
+		[version addObject:BSRow(BSL(@"In your purchases"), [owned containsObject:@(appIdNum)] ? BSL(@"Yes") : BSL(@"Not in the list"))];
 
 	// Uyumluluk
 	NSMutableArray *compat = sections[BSDetailSectionCompat];
 	NSString *minOS = info[@"minOS"];
 	[compat addObject:BSRow(BSL(@"Minimum iOS"), minOS.length ? [NSString stringWithFormat:@"iOS %@ · %@", minOS, BSLF(@"this device: iOS %@", [BSCompat deviceOSVersion])] : nil)];
+	// Derlendiği iOS: asıl dosyanın LC_BUILD_VERSION değeri (Info.plist'ten bağımsız). Okunduysa göster.
+	NSString *binaryMinOS = BSText(info[@"binaryMinOS"]);
+	if (binaryMinOS.length && ![binaryMinOS isEqualToString:minOS ?: @""]) {
+		NSString *device = [BSCompat deviceOSVersion];
+		BOOL tooNew = [binaryMinOS compare:device options:NSNumericSearch] == NSOrderedDescending;
+		NSMutableDictionary *r = [BSRow(BSL(@"Built for iOS"), [NSString stringWithFormat:@"iOS %@", binaryMinOS]) mutableCopy];
+		if (tooNew) {
+			r[@"value"] = BSLF(@"iOS %@ — higher than this device (iOS %@); it most likely won't open", binaryMinOS, device);
+			r[@"color"] = [UIColor systemOrangeColor];
+		}
+		[compat addObject:r];
+	}
 	[compat addObject:BSRow(BSL(@"Devices"), [self familiesText:info[@"families"]])];
 	[compat addObject:BSRow(BSL(@"Architecture"), [self archsText:info])];
+	if (info[@"encrypted"] != nil)
+		[compat addObject:BSRow(BSL(@"App Store encryption"), [info[@"encrypted"] boolValue] ? BSL(@"Encrypted (FairPlay) — can't be re-signed without decrypting") : BSL(@"Not encrypted"))];
 	NSArray *capabilities = [info[@"capabilities"] isKindOfClass:[NSArray class]] ? info[@"capabilities"] : nil;
 	NSMutableArray *capabilityNames = [NSMutableArray array];
-	for (NSString *c in capabilities) [capabilityNames addObject:[self capabilityName:c]];
-	[compat addObject:BSRow(BSL(@"Required features"), capabilities ? (capabilityNames.count ? [capabilityNames componentsJoinedByString:@"\n"] : BSL(@"None")) : nil)];
+	BOOL anyMissing = NO;
+	for (NSString *c in capabilities) {
+		if ([self deviceLacksCapability:c]) { [capabilityNames addObject:[NSString stringWithFormat:@"%@ — %@", [self capabilityName:c], BSL(@"not on this device")]]; anyMissing = YES; }
+		else [capabilityNames addObject:[self capabilityName:c]];
+	}
+	NSMutableDictionary *capRow = [BSRow(BSL(@"Required features"), capabilities ? (capabilityNames.count ? [capabilityNames componentsJoinedByString:@"\n"] : BSL(@"None")) : nil) mutableCopy];
+	if (anyMissing) capRow[@"color"] = [UIColor systemOrangeColor];
+	[compat addObject:capRow];
 
 	// Kod imzası
 	NSMutableArray *signature = sections[BSDetailSectionSignature];
@@ -202,6 +270,30 @@ static NSDictionary *BSRow(NSString *title, NSString *value)
 	[build addObject:BSRow(@"Xcode", xcode ? [NSString stringWithFormat:@"%@%@", BSXcodeName(xcode), info[@"DTXcodeBuild"] ? [NSString stringWithFormat:@" (%@)", info[@"DTXcodeBuild"]] : @""] : nil)];
 	[build addObject:BSRow(@"SDK", BSText(info[@"DTSDKName"]))];
 	[build addObject:BSRow(BSL(@"Build machine"), BSText(info[@"BuildMachineOSBuild"]) ? [@"macOS " stringByAppendingString:BSText(info[@"BuildMachineOSBuild"])] : nil)];
+	NSString *plat = BSText(info[@"platformVersion"]);
+	if (plat.length) [build addObject:BSRow(BSL(@"Platform"), [NSString stringWithFormat:@"iOS %@%@", plat, BSText(info[@"platformBuild"]) ? [NSString stringWithFormat:@" (%@)", info[@"platformBuild"]] : @""])];
+	if (BSText(info[@"compiler"])) [build addObject:BSRow(@"Compiler", BSText(info[@"compiler"]))];
+	if (BSText(info[@"executable"])) [build addObject:BSRow(BSL(@"Executable"), BSText(info[@"executable"]))];
+	if (BSText(info[@"category"])) [build addObject:BSRow(BSL(@"Category"), BSText(info[@"category"]))];
+	if (BSText(info[@"region"])) [build addObject:BSRow(BSL(@"Base language"), BSText(info[@"region"]))];
+	NSArray *orientations = [info[@"orientations"] isKindOfClass:[NSArray class]] ? info[@"orientations"] : nil;
+	if (orientations.count) [build addObject:BSRow(BSL(@"Orientations"), [orientations componentsJoinedByString:@", "])];
+	NSArray *fonts = [info[@"fonts"] isKindOfClass:[NSArray class]] ? info[@"fonts"] : nil;
+	if (fonts.count) [build addObject:BSRow(BSLF(@"Custom fonts (%lu)", (unsigned long)fonts.count), BSJoinCapped(fonts, 10))];
+
+	// İzinler ve erişim
+	NSMutableArray *access = sections[BSDetailSectionAccess];
+	NSArray *privacy = [info[@"privacy"] isKindOfClass:[NSArray class]] ? info[@"privacy"] : nil;
+	if (privacy.count) [access addObject:BSRow(BSLF(@"Privacy access requested (%lu)", (unsigned long)privacy.count), BSJoinCapped(privacy, 20))];
+	NSArray *bgModes = [info[@"backgroundModes"] isKindOfClass:[NSArray class]] ? info[@"backgroundModes"] : nil;
+	if (bgModes.count) [access addObject:BSRow(BSL(@"Background modes"), [bgModes componentsJoinedByString:@"\n"])];
+	NSArray *urlSchemes = [info[@"urlSchemes"] isKindOfClass:[NSArray class]] ? info[@"urlSchemes"] : nil;
+	if (urlSchemes.count) [access addObject:BSRow(BSLF(@"Registers URL schemes (%lu)", (unsigned long)urlSchemes.count), BSJoinCapped(urlSchemes, 20))];
+	NSArray *queried = [info[@"queriedSchemes"] isKindOfClass:[NSArray class]] ? info[@"queriedSchemes"] : nil;
+	if (queried.count) [access addObject:BSRow(BSLF(@"Can open other apps (%lu)", (unsigned long)queried.count), BSJoinCapped(queried, 20))];
+	if ([info[@"atsArbitrary"] boolValue]) [access addObject:BSRow(BSL(@"Insecure HTTP allowed"), BSL(@"Yes (ATS arbitrary loads)"))];
+	if ([info[@"fileSharing"] boolValue]) [access addObject:BSRow(BSL(@"Files app sharing"), BSL(@"Yes"))];
+	if (info[@"nonExemptEncryption"] != nil) [access addObject:BSRow(BSL(@"Uses non-exempt encryption"), [info[@"nonExemptEncryption"] boolValue] ? BSL(@"Yes") : BSL(@"No"))];
 
 	// Diller
 	NSArray *languages = [info[@"languages"] isKindOfClass:[NSArray class]] ? info[@"languages"] : nil;
@@ -241,6 +333,7 @@ static NSDictionary *BSRow(NSString *title, NSString *value)
 		case BSDetailSectionCompat: return BSL(@"Compatibility");
 		case BSDetailSectionSignature: return BSL(@"Code signature");
 		case BSDetailSectionBuild: return BSL(@"Built with");
+		case BSDetailSectionAccess: return [self.rows[section] count] ? BSL(@"Permissions & access") : nil;
 		case BSDetailSectionLanguages: return BSL(@"Languages");
 		default: return nil;
 	}
@@ -250,9 +343,10 @@ static NSDictionary *BSRow(NSString *title, NSString *value)
 {
 	switch (section) {
 		case BSDetailSectionVersion: return BSL(@"The date comes from the version's own Info.plist (the same way ipatool reads it). \"Approximate\" means it was taken from when the package was uploaded to Apple's servers.");
-		case BSDetailSectionCompat: return BSL(@"Read from this version's own IPA on Apple's servers. Required features are what the app asks the device to have; most iPhones and iPads have the common ones.");
+		case BSDetailSectionCompat: return BSL(@"Read from this version's own IPA on Apple's servers. Built for iOS shows the executable's own minimum, apart from Info.plist. Required features are what the app asks the device to have; only the ones this device certainly lacks are flagged, the rest aren't individually checked.");
 		case BSDetailSectionSignature: return BSL(@"Since iOS 15, the system only installs apps whose code signature is in the new format (CodeDirectory 20400 or later, with DER entitlements). Old App Store versions keep the signature Apple gave them back then, so some can't be installed on this device in any way.");
 		case BSDetailSectionBuild: return BSL(@"Only for information: what the developer built this version with. It doesn't decide whether it installs.");
+		case BSDetailSectionAccess: return [self.rows[section] count] ? BSL(@"What the app declares it may access. Shown from Info.plist; it doesn't mean the app is using these right now.") : nil;
 		default: return nil;
 	}
 }

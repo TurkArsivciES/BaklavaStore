@@ -14,6 +14,8 @@
 #import "BSIPADownloader.h"
 #import "BSiTunesVersions.h"
 #import "BSInstaller.h"
+#import "BSAppSync.h"
+#import "BSCompat.h"
 #import "BSAppManager.h"
 #import "BSUpdates.h"
 #import "BSUpdatesViewController.h"
@@ -978,15 +980,67 @@ static const NSUInteger kBSMinSearchLength = 2;
 	long long appId = [app[@"appId"] longLongValue];
 	NSString *label = version ?: BSL(@"selected version");
 	NSString *title = app[@"name"] ? [NSString stringWithFormat:@"%@ %@", app[@"name"], label] : label;
-	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:[NSString stringWithFormat:@"ID: %lld", versionId] preferredStyle:UIAlertControllerStyleActionSheet];
-	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Install (via the App Store)") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self startDownloadForApp:app versionId:versionId label:label];
-	}]];
-	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Install directly (IPA + installd)") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self downloadIPAForApp:app versionId:versionId version:version thenInstall:YES];
-	}]];
+
+	// Sürüm eski imzalıysa (iOS 15+) kullanıcı baştan bilsin
+	NSDictionary *info = versionId > 0 ? [BSiTunesVersions cachedInfoForAppId:appId versionId:versionId] : nil;
+	BOOL oldSignature = [info[@"sigChecked"] boolValue] && ![info[@"sigModern"] boolValue] && [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 15;
+	BSAppSyncState appSync = [BSAppSync state];
+	BOOL appSyncUsable = appSync == BSAppSyncStateReady || appSync == BSAppSyncStateNeedsRespring;
+	BSInstallMethod preferred = [BSInstaller defaultMethod];
+	// Kurulu sürümden eskiye geçiliyorsa: önce veri yedeği, gerekirse sil → kur → geri yükle
+	NSString *bundleId = app[@"bundleId"];
+	NSString *installedVersion = [bundleId length] ? [BSBackup installedVersionForBundleId:bundleId] : nil;
+	BOOL downgrade = installedVersion.length && version.length && [version compare:installedVersion options:NSNumericSearch] == NSOrderedAscending;
+	BOOL safe = downgrade && [BSInstaller safeDowngrade];
+
+	NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"ID: %lld", versionId]];
+	if (safe) [lines addObject:BSLF(@"↓ Installed: %@ → %@. BaklavaStore backs up the app's data first. If installd refuses the older version, it deletes the app, installs this version and restores the data.", installedVersion, version)];
+	else if (downgrade) [lines addObject:BSLF(@"↓ Installed: %@ → %@. Safe downgrade is off in Settings, so no backup is taken.", installedVersion, version)];
+	if (oldSignature) [lines addObject:BSL(@"⚠️ This version has an old code signature. iOS 15 and later won't install it with the App Store or installd; with AppSync it may install but won't open.")];
+	[lines addObject:BSL(@"App Store: Apple's own way, progress also shows on the home screen.\ninstalld: downloads the IPA (kept in the Library) and installs it.\nAppSync: like installd, with the signature check skipped (jailbreak only).")];
+	UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:[lines componentsJoinedByString:@"\n\n"] preferredStyle:UIAlertControllerStyleActionSheet];
+
+	NSString *(^mark)(BSInstallMethod, NSString *) = ^NSString *(BSInstallMethod m, NSString *t) {
+		return m == preferred ? [t stringByAppendingFormat:@" · %@", BSL(@"default")] : t;
+	};
+	void (^install)(BSInstallMethod) = ^(BSInstallMethod m) {
+		if (safe) { [self safelyDowngradeApp:app versionId:versionId version:version method:m]; return; }
+		if (m == BSInstallMethodAppStore) [self startDownloadForApp:app versionId:versionId label:label];
+		else [self downloadIPAForApp:app versionId:versionId version:version thenInstall:YES method:m];
+	};
+	UIAlertAction *viaStore = [UIAlertAction actionWithTitle:mark(BSInstallMethodAppStore, BSL(@"Install with the App Store")) style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		install(BSInstallMethodAppStore);
+	}];
+	UIAlertAction *viaInstalld = [UIAlertAction actionWithTitle:mark(BSInstallMethodInstalld, BSL(@"Install with installd (IPA)")) style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		install(BSInstallMethodInstalld);
+	}];
+	NSString *appSyncTitle = appSyncUsable ? mark(BSInstallMethodAppSync, BSL(@"Install with AppSync Unified"))
+		: [NSString stringWithFormat:@"AppSync Unified · %@", [BSAppSync stateTitle]];
+	UIAlertAction *viaAppSync = [UIAlertAction actionWithTitle:appSyncTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		void (^go)(void) = ^{ install(BSInstallMethodAppSync); };
+		if (!oldSignature) { go(); return; }
+		UIAlertController *warn = [UIAlertController alertControllerWithTitle:BSL(@"It probably won't open")
+			message:BSL(@"AppSync skips installd's check, so this old-signature version may install. But iOS checks the signature again when the app opens, and Apple's encrypted App Store files can't be re-signed, so it will most likely crash at launch.")
+			preferredStyle:UIAlertControllerStyleAlert];
+		[warn addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+		[warn addAction:[UIAlertAction actionWithTitle:BSL(@"Install anyway") style:UIAlertActionStyleDefault handler:^(UIAlertAction *b) { go(); }]];
+		[[self topPresenter] presentViewController:warn animated:YES completion:nil];
+	}];
+	viaAppSync.enabled = appSyncUsable;
+	// Eski imzalı sürüm App Store ve installd ile kurulamaz: seçenek görünür ama gri
+	viaStore.enabled = !oldSignature;
+	viaInstalld.enabled = !oldSignature;
+
+	NSArray *ordered = @[viaStore, viaInstalld, viaAppSync];
+	if (preferred == BSInstallMethodInstalld) ordered = @[viaInstalld, viaStore, viaAppSync];
+	else if (preferred == BSInstallMethodAppSync && appSyncUsable) ordered = @[viaAppSync, viaStore, viaInstalld];
+	for (UIAlertAction *action in ordered) [sheet addAction:action];
+	if (preferred != BSInstallMethodAsk) {
+		UIAlertAction *first = ordered.firstObject;
+		if (first.enabled) sheet.preferredAction = first;
+	}
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Download as IPA") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-		[self downloadIPAForApp:app versionId:versionId version:version thenInstall:NO];
+		[self downloadIPAForApp:app versionId:versionId version:version thenInstall:NO method:BSInstallMethodInstalld];
 	}]];
 	[sheet addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	sheet.popoverPresentationController.sourceView = self.view;
@@ -996,6 +1050,16 @@ static const NSUInteger kBSMinSearchLength = 2;
 }
 
 - (void)downloadIPAForApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version thenInstall:(BOOL)install
+{
+	[self downloadIPAForApp:app versionId:versionId version:version thenInstall:install method:BSInstallMethodInstalld];
+}
+
+- (void)downloadIPAForApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version thenInstall:(BOOL)install method:(BSInstallMethod)method
+{
+	[self downloadIPAForApp:app versionId:versionId version:version thenInstall:install method:method backup:nil];
+}
+
+- (void)downloadIPAForApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version thenInstall:(BOOL)install method:(BSInstallMethod)method backup:(BSBackupInfo *)backup
 {
 	if ([BSIPADownloader isDownloading]) {
 		[self showAlert:BSL(@"Another download is in progress") message:BSL(@"BaklavaStore downloads one IPA at a time. Wait for it to finish (or cancel it from the card at the top), then try again.")];
@@ -1032,7 +1096,7 @@ static const NSUInteger kBSMinSearchLength = 2;
 		}
 		if (install) {
 			[BSActivityBanner removeItem:bannerId];
-			[self installIPAAtPath:ipaPath bundleId:app[@"bundleId"] name:app[@"name"] appId:[app[@"appId"] longLongValue] versionId:versionId label:version];
+			[self installIPAAtPath:ipaPath bundleId:app[@"bundleId"] name:app[@"name"] appId:[app[@"appId"] longLongValue] versionId:versionId label:version method:method backup:backup];
 			return;
 		}
 		__weak typeof(self) weakSelf = self;
@@ -1167,24 +1231,120 @@ static const NSUInteger kBSMinSearchLength = 2;
 
 - (void)installIPAAtPath:(NSString *)path bundleId:(NSString *)bundleId name:(NSString *)name appId:(long long)appId versionId:(long long)versionId label:(NSString *)label
 {
+	[self installIPAAtPath:path bundleId:bundleId name:name appId:appId versionId:versionId label:label method:BSInstallMethodInstalld];
+}
+
+- (void)installIPAAtPath:(NSString *)path bundleId:(NSString *)bundleId name:(NSString *)name appId:(long long)appId versionId:(long long)versionId label:(NSString *)label method:(BSInstallMethod)method
+{
+	[self installIPAAtPath:path bundleId:bundleId name:name appId:appId versionId:versionId label:label method:method backup:nil];
+}
+
+- (void)installIPAAtPath:(NSString *)path bundleId:(NSString *)bundleId name:(NSString *)name appId:(long long)appId versionId:(long long)versionId label:(NSString *)label method:(BSInstallMethod)method backup:(BSBackupInfo *)backup
+{
+	BOOL viaAppSync = method == BSInstallMethodAppSync;
+	if (viaAppSync) [BSiTunesVersions log:@"Kurulum AppSync Unified ile (%@, %@)", path.lastPathComponent, [BSAppSync stateTitle]];
 	NSString *bannerId = [@"installd:" stringByAppendingString:path.lastPathComponent];
 	NSString *displayName = name.length ? name : path.lastPathComponent;
 	NSString *title = label.length ? [NSString stringWithFormat:@"%@ %@", displayName, label] : displayName;
-	[BSActivityBanner showItem:bannerId title:title detail:BSL(@"Installing with installd…") fraction:-1 icon:BSInstalledAppIcon(bundleId) cancel:nil tap:nil];
+	[BSActivityBanner showItem:bannerId title:title detail:viaAppSync ? BSL(@"Installing with AppSync Unified…") : BSL(@"Installing with installd…") fraction:-1 icon:BSInstalledAppIcon(bundleId) cancel:nil tap:nil];
 	[BSInstaller installIPAAtPath:path bundleId:bundleId status:^(NSString *status) {
 		[BSActivityBanner updateItem:bannerId detail:status fraction:-1];
 	} completion:^(NSString *errorMessage) {
 		if (errorMessage) {
+			// Güvenli sürüm düşürme: installd eskiyi yeninin üstüne kurmadıysa sil → kur → geri yükle
+			if (backup && [BSInstaller isDowngradeRefusal:errorMessage]) {
+				[BSiTunesVersions log:@"Sürüm düşürme: installd reddetti, sil → kur → geri yükle (%@)", bundleId];
+				[BSActivityBanner removeItem:bannerId];
+				[self reinstallIPAAtPath:path bundleId:bundleId title:title method:method backup:backup];
+				return;
+			}
 			[BSActivityBanner finishItem:bannerId success:NO detail:BSL(@"Installation failed") removeAfter:4 tap:nil];
 			NSString *message = [errorMessage stringByAppendingFormat:@"\n\n%@", BSLF(@"The IPA is kept in the IPA Library (%@).", path.lastPathComponent)];
+			if (backup) message = [message stringByAppendingFormat:@"\n\n%@", BSL(@"The installed app and its data weren't touched. The backup taken before is in Backups.")];
 			[self showAlert:BSL(@"Installation failed") message:message];
 			return;
 		}
-		[BSActivityBanner finishItem:bannerId success:YES detail:BSL(@"Installed · Tap to open") removeAfter:6 tap:^{
+		NSString *done = backup ? BSL(@"Installed · data kept · Tap to open") : BSL(@"Installed · Tap to open");
+		[BSActivityBanner finishItem:bannerId success:YES detail:done removeAfter:6 tap:^{
 			[BSAppManager openBundleId:bundleId];
 			[BSActivityBanner removeItem:bannerId];
 		}];
 		[self reloadApps];
+	}];
+}
+
+#pragma mark - Güvenli sürüm düşürme (yedekle → kur → gerekirse sil, kur, geri yükle)
+
+- (void)safelyDowngradeApp:(NSDictionary *)app versionId:(long long)versionId version:(NSString *)version method:(BSInstallMethod)method
+{
+	NSString *bundleId = app[@"bundleId"];
+	NSString *name = [app[@"name"] length] ? app[@"name"] : bundleId;
+	NSString *title = version.length ? [NSString stringWithFormat:@"%@ %@", name, version] : name;
+	NSString *bannerId = [@"downgrade:" stringByAppendingString:bundleId];
+	[BSiTunesVersions log:@"Sürüm düşürme başladı: %@ → %@ (%@)", bundleId, version, [BSInstaller titleForMethod:method]];
+	[BSActivityBanner showItem:bannerId title:title detail:BSL(@"Backing up the app's data…") fraction:-1 icon:BSInstalledAppIcon(bundleId) cancel:nil tap:nil];
+	[BSBackup backupBundleId:bundleId completion:^(BSBackupInfo *backup, NSString *errorMessage) {
+		[BSActivityBanner removeItem:bannerId];
+		if (!backup) {
+			[BSiTunesVersions log:@"Sürüm düşürme: yedek alınamadı: %@", errorMessage];
+			UIAlertController *alert = [UIAlertController alertControllerWithTitle:BSL(@"Backup failed")
+				message:[errorMessage ?: @"" stringByAppendingFormat:@"\n\n%@", BSL(@"Install without a backup? If the app has to be deleted, its data will be lost.")]
+				preferredStyle:UIAlertControllerStyleAlert];
+			[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+			[alert addAction:[UIAlertAction actionWithTitle:BSL(@"Install without backup") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+				if (method == BSInstallMethodAppStore) [self startDownloadForApp:app versionId:versionId label:version];
+				else [self downloadIPAForApp:app versionId:versionId version:version thenInstall:YES method:method];
+			}]];
+			[[self topPresenter] presentViewController:alert animated:YES completion:nil];
+			return;
+		}
+		[BSiTunesVersions log:@"Sürüm düşürme: yedek hazır %@", backup.path.lastPathComponent];
+		// App Store yolu veriyi kendisi korur; yedek sadece güvence
+		if (method == BSInstallMethodAppStore) [self startDownloadForApp:app versionId:versionId label:version];
+		else [self downloadIPAForApp:app versionId:versionId version:version thenInstall:YES method:method backup:backup];
+	}];
+}
+
+- (void)reinstallIPAAtPath:(NSString *)path bundleId:(NSString *)bundleId title:(NSString *)title method:(BSInstallMethod)method backup:(BSBackupInfo *)backup
+{
+	NSString *bannerId = [@"downgrade:" stringByAppendingString:bundleId];
+	UIImage *icon = BSInstalledAppIcon(bundleId);
+	void (^fail)(NSString *, NSString *) = ^(NSString *alertTitle, NSString *message) {
+		[BSActivityBanner finishItem:bannerId success:NO detail:alertTitle removeAfter:4 tap:nil];
+		[self showAlert:alertTitle message:message];
+		[self reloadApps];
+	};
+	[BSActivityBanner showItem:bannerId title:title detail:BSL(@"1/3 · Deleting the installed version…") fraction:-1 icon:icon cancel:nil tap:nil];
+	[BSAppManager uninstallBundleId:bundleId completion:^(NSString *uninstallError) {
+		if (uninstallError) {
+			fail(BSL(@"Downgrade failed"), [uninstallError stringByAppendingFormat:@"\n\n%@", BSL(@"Nothing was changed; the backup is in Backups.")]);
+			return;
+		}
+		[BSActivityBanner showItem:bannerId title:title detail:BSL(@"2/3 · Installing the older version…") fraction:-1 icon:icon cancel:nil tap:nil];
+		[BSInstaller installIPAAtPath:path bundleId:bundleId status:^(NSString *status) {
+			[BSActivityBanner updateItem:bannerId detail:[@"2/3 · " stringByAppendingString:status] fraction:-1];
+		} completion:^(NSString *installError) {
+			if (installError) {
+				fail(BSL(@"Downgrade failed"), [installError stringByAppendingFormat:@"\n\n%@", BSL(@"The app was deleted but this version couldn't be installed. Its data is safe in Backups: install any version, then restore it from there.")]);
+				return;
+			}
+			[BSActivityBanner showItem:bannerId title:title detail:BSL(@"3/3 · Restoring the app's data…") fraction:-1 icon:icon cancel:nil tap:nil];
+			// LaunchServices'in yeni kurulumu (ve veri klasörünü) görmesi için kısa bir bekleme
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				[BSBackup restoreBackup:backup completion:^(NSString *restoreError) {
+					if (restoreError) {
+						fail(BSL(@"Data couldn't be restored"), [restoreError stringByAppendingFormat:@"\n\n%@", BSL(@"The older version is installed. Open it once, then restore the backup from Backups.")]);
+						return;
+					}
+					[BSiTunesVersions log:@"Sürüm düşürme tamam: %@", bundleId];
+					[BSActivityBanner finishItem:bannerId success:YES detail:BSL(@"Downgraded · data restored · Tap to open") removeAfter:8 tap:^{
+						[BSAppManager openBundleId:bundleId];
+						[BSActivityBanner removeItem:bannerId];
+					}];
+					[self reloadApps];
+				}];
+			});
+		}];
 	}];
 }
 

@@ -17,6 +17,7 @@ static NSDictionary *BSClean(NSDictionary *input)
 	NSMutableDictionary *out = [NSMutableDictionary dictionary];
 	[input enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
 		if (![key isKindOfClass:[NSString class]]) return;
+		if ([key isEqualToString:@"appDescription"]) return;   // uzun açıklama ayarlara yazılmaz
 		if ([obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSNumber class]] || [obj isKindOfClass:[NSDate class]])
 			out[key] = obj;
 	}];

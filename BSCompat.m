@@ -87,7 +87,10 @@ static NSComparisonResult BSCompareOS(NSString *a, NSString *b)
 	BSCompatBuffer buffer = { bytes, length };
 	BSMachOInfo info = BSMachOInspect(BSCompatBufferRead, &buffer);
 	if (!info.valid || !(info.archs & (BSArch32BitMask | BSArchARM64 | BSArchARM64e))) return @{};
-	return @{ @"archs": @(info.archs) };
+	NSMutableDictionary *out = [@{ @"archs": @(info.archs) } mutableCopy];
+	if (info.minOS) { char v[16]; BSMachOVersionString(info.minOS, v, sizeof(v)); out[@"binaryMinOS"] = @(v); }
+	if (info.encrypted >= 0) out[@"encrypted"] = @(info.encrypted == 1);
+	return out;
 }
 
 + (BSCompatLevel)evaluate:(NSDictionary *)info summary:(NSString **)summary reasons:(NSArray<NSString *> **)reasons
@@ -113,7 +116,7 @@ static NSComparisonResult BSCompareOS(NSString *a, NSString *b)
 	BOOL phone = [families containsObject:@1], pad = [families containsObject:@2];
 	if (phone && pad) [parts addObject:BSL(@"iPhone & iPad")];
 	else if (pad) [parts addObject:BSL(@"iPad only")];
-	else if (phone) [parts addObject:BSL(@"iPhone only")];
+	else if (phone) [parts addObject:(isPad ? BSL(@"iPhone · runs on iPad") : BSL(@"iPhone only"))];
 	if (pad && !phone && !isPad) [problems addObject:BSL(@"This version is made only for iPad.")];
 	if (phone && !pad && isPad) [notes addObject:BSL(@"iPhone app: it runs on iPad in iPhone (compatibility) mode.")];
 
