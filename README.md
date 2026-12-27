@@ -10,16 +10,16 @@ Nyxian ile cihaz üzerinde derlenmek üzere Objective-C ile yazıldı. Arayüz T
 ## 📸 Ekran görüntüleri / Screenshots
 
 <p align="center">
-  <img src="screenshots/home.png" width="420" alt="Ana ekran / Home">
-  <img src="screenshots/app-page.png" width="420" alt="Uygulama sayfası / App page">
+  <img src="screenshots/app-page.png" width="440" alt="Uygulama sayfası / App page">
+  <img src="screenshots/version-list.png" width="440" alt="Sürüm listesi / Version list">
 </p>
 <p align="center">
-  <img src="screenshots/version-list.png" width="420" alt="Sürüm listesi / Version list">
-  <img src="screenshots/reviews.png" width="420" alt="Değerlendirmeler ve yorumlar / Ratings & reviews">
+  <img src="screenshots/version-detail.png" width="440" alt="Sürüm ayrıntıları / Version details">
+  <img src="screenshots/info-edit.png" width="440" alt="Info.plist düzenleme / Edit Info.plist">
 </p>
 <p align="center">
-  <img src="screenshots/updates.png" width="420" alt="Güncellemeler / Updates">
-  <img src="screenshots/settings.png" width="420" alt="Ayarlar / Settings">
+  <img src="screenshots/settings.png" width="440" alt="Hesap ve ayarlar / Account & settings">
+  <img src="screenshots/install-methods.png" width="440" alt="Kurulum yöntemleri / Install methods">
 </p>
 
 ## 1.6'te yeni
